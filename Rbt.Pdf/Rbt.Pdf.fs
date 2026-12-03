@@ -141,7 +141,9 @@ module Lexer =
         | Some b -> advance s 1; Some b
 
     let isWhitespace b = b = 0uy || b = 9uy || b = 10uy || b = 12uy || b = 13uy || b = 32uy
-    let isDelimiter b = Array.contains b [| 40uy; 41uy; 60uy; 62uy; 91uy; 93uy; 123uy; 125uy; 47uy; 37uy |]
+    let isDelimiter = function
+        | 40uy | 41uy | 60uy | 62uy | 91uy | 93uy | 123uy | 125uy | 47uy | 37uy -> true
+        | _ -> false
     let isDigit b = b >= 48uy && b <= 57uy
     let isHexDigit b = isDigit b || (b >= 65uy && b <= 70uy) || (b >= 97uy && b <= 102uy)
 
@@ -157,48 +159,64 @@ module Lexer =
             | _ -> ()
         loop ()
 
-    let readName (s: LexState) =
+    let internal readNameAt (data: byte[]) start =
+        let nibble b =
+            if isDigit b then int b - 48
+            elif b >= 65uy && b <= 70uy then int b - 55
+            elif b >= 97uy && b <= 102uy then int b - 87
+            else -1
         let sb = StringBuilder()
-        let rec loop () =
-            match peek s with
-            | None -> ()
-            | Some b when isWhitespace b || isDelimiter b -> ()
-            | Some 35uy -> // #
-                advance s 1
-                let h1 = read s
-                let h2 = read s
-                match h1, h2 with
-                | Some a, Some b ->
-                    let hex = bytesToAscii [| a; b |]
-                    sb.Append(char (Convert.ToInt32(hex, 16))) |> ignore
-                | _ -> ()
-                loop ()
-            | Some b ->
-                advance s 1
-                sb.Append(char b) |> ignore
-                loop ()
-        loop ()
-        sb.ToString()
+        let mutable i = start
+        while i < data.Length && not (isWhitespace data.[i] || isDelimiter data.[i]) do
+            let mutable b = data.[i]
+            i <- i + 1
+            // Old writers sometimes emitted a literal '#'. Only consume the
+            // next two bytes for a complete #xx escape, never a token boundary.
+            if b = 35uy && data.Length - i >= 2 then
+                let hi, lo = nibble data.[i], nibble data.[i + 1]
+                if hi >= 0 && lo >= 0 then
+                    b <- byte ((hi <<< 4) ||| lo)
+                    i <- i + 2
+            sb.Append(char b) |> ignore
+        struct (sb.ToString(), i)
 
-    let readNumber (s: LexState) (first: byte) =
+    let readName (s: LexState) =
+        let struct (name, pos) = readNameAt s.Data s.Pos
+        s.Pos <- pos
+        name
+
+    let internal finite (r: float) = not (Double.IsNaN r || Double.IsInfinity r)
+
+    let internal readNumberAt (data: byte[]) pos (first: byte) =
         let sb = StringBuilder()
         sb.Append(char first) |> ignore
-        let mutable isReal = (first = 46uy)
-        let rec loop () =
-            match peek s with
-            | Some b when isDigit b ->
-                advance s 1
-                sb.Append(char b) |> ignore
-                loop ()
-            | Some 46uy when not isReal ->
-                advance s 1
-                sb.Append('.') |> ignore
-                isReal <- true
-                loop ()
-            | _ -> ()
-        loop ()
-        let str = sb.ToString()
-        if isReal then TokReal (Double.Parse(str))
+        let mutable real = first = 46uy
+        let mutable i = pos
+        while i < data.Length && (isDigit data.[i] || (data.[i] = 46uy && not real)) do
+            if data.[i] = 46uy then real <- true
+            sb.Append(char data.[i]) |> ignore
+            i <- i + 1
+        // Exponents aren't PDF syntax, but some writers emitted them in Rects.
+        // Accept a complete binary64-style exponent only, never an operator such as ET.
+        if i < data.Length && (data.[i] = 69uy || data.[i] = 101uy) then
+            let mutable j = i + 1
+            if j < data.Length && (data.[j] = 43uy || data.[j] = 45uy) then j <- j + 1
+            let digits = j
+            while j < data.Length && j - digits < 3 && isDigit data.[j] do j <- j + 1
+            if j > digits && (j = data.Length || isWhitespace data.[j] || isDelimiter data.[j]) then
+                while i < j do
+                    sb.Append(char data.[i]) |> ignore
+                    i <- i + 1
+                real <- true
+        struct (sb.ToString(), real, i)
+
+    let readNumber (s: LexState) (first: byte) =
+        let struct (str, real, pos) = readNumberAt s.Data s.Pos first
+        s.Pos <- pos
+        if real then
+            let r = Double.Parse(str, Globalization.CultureInfo.InvariantCulture)
+            if not (finite r) then failwith "PDF real is out of range"
+            TokReal r
         else TokInt (Int64.Parse(str))
 
     let readLiteralString (s: LexState) =
@@ -1256,6 +1274,53 @@ module Output =
     let private hexEncode (data: byte[]) =
         bytesToHex data
 
+    // Names are byte strings. The lexer has already decoded each #xx escape;
+    // writing the decoded '#' or a delimiter literally changes the next parse.
+    let private appendName (sb: StringBuilder) (name: string) =
+        let needsEscape c =
+            c <= ' ' || c >= '\x7f' || c = '#' || Lexer.isDelimiter (byte c)
+        sb.Append('/') |> ignore
+        let mutable i = 0
+        while i < name.Length && not (needsEscape name.[i]) do i <- i + 1
+        if i = name.Length then sb.Append(name) |> ignore
+        else
+            let hex = "0123456789ABCDEF"
+            for c in name do
+                if needsEscape c then
+                    let b = int (byte c)
+                    sb.Append('#').Append(hex.[b >>> 4]).Append(hex.[b &&& 15]) |> ignore
+                else sb.Append(c) |> ignore
+        sb.Append(' ') |> ignore
+
+    let private appendReal (sb: StringBuilder) (r: float) =
+        if not (Lexer.finite r) then invalidArg "r" "PDF reals must be finite"
+        let text = r.ToString("R", System.Globalization.CultureInfo.InvariantCulture)
+        let e = text.IndexOf('E')
+        let e = if e < 0 then text.IndexOf('e') else e
+        let dot = text.IndexOf('.')
+        if e < 0 then
+            sb.Append(text) |> ignore
+            if dot < 0 then sb.Append(".0") |> ignore
+        else
+            // Preserve precision without writing scientific notation (including
+            // on Fable, where JS Number.toString switches to it for small values).
+            let start = if text.[0] = '-' then 1 else 0
+            if start > 0 then sb.Append('-') |> ignore
+            let decimalAt = (if dot < 0 then e else dot) - start + Int32.Parse(text.Substring(e + 1))
+            if decimalAt <= 0 then
+                sb.Append("0.") |> ignore
+                for _ in 1 .. -decimalAt do sb.Append('0') |> ignore
+            let mutable digits = 0
+            for i in start .. e - 1 do
+                if text.[i] <> '.' then
+                    if digits > 0 && digits = decimalAt then sb.Append('.') |> ignore
+                    sb.Append(text.[i]) |> ignore
+                    digits <- digits + 1
+            if decimalAt >= digits then
+                for _ in digits + 1 .. decimalAt do sb.Append('0') |> ignore
+                sb.Append(".0") |> ignore
+        sb.Append(' ') |> ignore
+
     let rec serialize (obj: PdfObj) =
         let sb = StringBuilder()
         serializeTo sb obj
@@ -1264,12 +1329,11 @@ module Output =
     and serializeTo (sb: StringBuilder) (obj: PdfObj) =
         match obj with
         | PdfInt n -> sb.Append(n.ToString()).Append(' ') |> ignore
-        // (Invariant: a culture's decimal comma is not PDF.)
-        | PdfReal r -> sb.Append(r.ToString("0.######", System.Globalization.CultureInfo.InvariantCulture)).Append(' ') |> ignore
+        | PdfReal r -> appendReal sb r
         | PdfBool b -> sb.Append(if b then "true " else "false ") |> ignore
         | PdfNull -> sb.Append("null ") |> ignore
         | PdfString data -> sb.Append('<').Append(hexEncode data).Append("> ") |> ignore
-        | PdfName n -> sb.Append('/').Append(n).Append(' ') |> ignore
+        | PdfName n -> appendName sb n
         | PdfArray arr ->
             sb.Append("[ ") |> ignore
             for item in arr do serializeTo sb item
@@ -1277,7 +1341,7 @@ module Output =
         | PdfDict d ->
             sb.Append("<<\n") |> ignore
             for KeyValue(k, v) in d do
-                sb.Append('/').Append(k).Append(' ') |> ignore
+                appendName sb k
                 serializeTo sb v
                 sb.Append('\n') |> ignore
             sb.Append(">> ") |> ignore
@@ -1558,41 +1622,16 @@ module ContentStream =
             THexString (buf.ToArray())
 
         let readNumber (first: byte) =
-            let sb = Text.StringBuilder()
-            sb.Append(char first) |> ignore
-            let mutable isReal = (first = 46uy)
-            let mutable cont = true
-            while cont do
-                match peek () with
-                | Some b when isDigit b -> advance (); sb.Append(char b) |> ignore
-                | Some 46uy when not isReal -> advance (); sb.Append('.') |> ignore; isReal <- true
-                | _ -> cont <- false
-            let str = sb.ToString()
+            let struct (str, _, next) = Lexer.readNumberAt data pos first
+            pos <- next
             match Double.TryParse(str, Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
-            | true, v -> TNumber v
+            | true, v when Lexer.finite v -> TNumber v
             | _ -> TNumber 0.0
 
         let readName () =
-            advance () // skip /
-            let sb = Text.StringBuilder()
-            let mutable cont = true
-            while cont do
-                match peek () with
-                | None -> cont <- false
-                | Some b when isWhitespace b || isDelimiter b -> cont <- false
-                | Some 35uy -> // #hex
-                    advance ()
-                    let h1 = read ()
-                    let h2 = read ()
-                    match h1, h2 with
-                    | Some a, Some b ->
-                        let hex = bytesToAscii [| a; b |]
-                        match Int32.TryParse(hex, Globalization.NumberStyles.HexNumber, Globalization.CultureInfo.InvariantCulture) with
-                        | true, v -> sb.Append(char v) |> ignore
-                        | _ -> ()
-                    | _ -> ()
-                | Some b -> advance (); sb.Append(char b) |> ignore
-            TName (sb.ToString())
+            let struct (name, next) = Lexer.readNameAt data (pos + 1)
+            pos <- next
+            TName name
 
         let readInlineImage () =
             // After "BI" keyword: parse key/value pairs until "ID", then raw data until EI
@@ -2339,15 +2378,14 @@ module FontResolve =
                         | None -> None
 
                 let encoding, encodingDiffs =
-                    match Pdf.dictGet doc "Encoding" fontObj with
+                    match Pdf.dictGet doc "Encoding" fontObj |> Option.map (Pdf.deref doc) with
                     | Some (PdfName enc) -> enc, Map.empty
-                    | Some encObj ->
-                        let encObj = Pdf.deref doc encObj
+                    | Some (PdfDict _ as encObj) ->
                         let baseEnc =
-                            match Pdf.dictGet doc "BaseEncoding" encObj with
+                            match Pdf.dictGet doc "BaseEncoding" encObj |> Option.map (Pdf.deref doc) with
                             | Some (PdfName n) -> n | _ -> "WinAnsi"
                         let diffs =
-                            match Pdf.dictGet doc "Differences" encObj with
+                            match Pdf.dictGet doc "Differences" encObj |> Option.map (Pdf.deref doc) with
                             | Some (PdfArray items) ->
                                 let mutable code = 0
                                 let mutable m = Map.empty

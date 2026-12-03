@@ -291,8 +291,73 @@ module Encrypt =
         sb.Append($"trailer\n<</Size {encNum + 1} /Root 1 0 R /Encrypt {encNum} 0 R /ID [{hex id0} {hex id0}]>>\nstartxref\n{xrefPos}\n%%%%EOF\n") |> ignore
         latin1 (sb.ToString())
 
+// Same annotation-only page for a valid encrypted PDF and an old writer that
+// emitted bare '#' in names. Both its dictionary and its content use the image name.
+let stampFixture stampName imageName left =
+    let stream header (bytes: string) =
+        $"<<{header} /Length {bytes.Length}>>\nstream\n{bytes}\nendstream"
+    let stamp rect flags =
+        $"<</Subtype /Stamp /Name {stampName} /F {flags} /Rect [{rect}] /AP <</N 6 0 R>>>>"
+    let objects =
+        [ 1, "<</Type /Catalog /Pages 2 0 R>>"
+          2, "<</Type /Pages /Kids [3 0 R] /Count 1>>"
+          3, "<</Type /Page /Parent 2 0 R /MediaBox [0 0 80 60] /Annots [4 0 R 5 0 R]>>"
+          4, stamp $"{left} 10 50 30" 132 // Print + Locked: visible on screen
+          5, stamp "10 35 50 55" 164 // also NoView
+          6, stream ($"/Subtype /Form /BBox [0 0 2 1] /Resources <</XObject <<{imageName} 7 0 R>>>>") ($"2 0 0 1 0 0 cm {imageName} Do")
+          7, stream "/Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8" "\xff\x00\x00\x00\x00\xff" ]
+    build normal objects 1
+
+let encryptedStampFixture () =
+    stampFixture "/#2341Sample" "/Tile#2342#20#2F#FE" "0.00000001" |> Encrypt.pdf 6 "" "owner" -4
+
+let encryptedStampRegression () =
+    let plain = encryptedStampFixture () |> Encryption.decrypt netCrypto "" |> Async.RunSynchronously
+    for label, bytes, expected in
+        ["decrypted", plain.Data, "#41Sample"; "legacy", stampFixture "/#Sample" "/Tile#" "1.0E-08", "#Sample"] do
+        let doc = Pdf.openData bytes
+        check $"{label}: preserves the literal stamp name"
+            (Pdf.dictGet doc "Name" (PdfIndirect (4, 0)) = Some (PdfName expected))
+        check $"{label}: preserves the small placement coordinate"
+            (match Pdf.dictGet doc "Rect" (PdfIndirect (4, 0)) with
+             | Some (PdfArray (PdfReal x :: _)) -> x = 1e-8
+             | _ -> false)
+        for scale in [1.0; 1.5] do
+            let pixels = renderPage (RenderOptions.native ()) doc 1 scale |> Option.get |> rasterize
+            let pixel x y = pixels.[int (float y * scale) * int (80. * scale) + int (float x * scale)]
+            check $"{label} stamp at {scale}x: red and blue image halves inside Rect"
+                (pixel 18 40 = Pixel.pack 0uy 0uy 255uy 255uy && pixel 42 40 = Pixel.pack 255uy 0uy 0uy 255uy)
+            check $"{label} stamp at {scale}x: outside Rect and NoView stamp remain white"
+                (pixel 65 40 = 0xffffffffu && pixel 18 15 = 0xffffffffu)
+    for n in [1e-8; -2.5e-22; 1.25e25] do
+        let token = Output.serialize (PdfReal n)
+        check $"serialized real {n} is a plain decimal and round trips"
+            (token.TrimEnd() |> Seq.forall (fun c -> Char.IsDigit c || c = '-' || c = '.')
+             && Parser.parseObj (Lexer.create (latin1 token) 0) = PdfReal n)
+
+let freeTextEncodingFixture () =
+    let stream header (data: string) = $"<<{header} /Length {data.Length}>>\nstream\n{data}\nendstream"
+    build normal
+        [ 1, "<</Type /Catalog /Pages 2 0 R>>"
+          2, "<</Type /Pages /Kids [3 0 R] /Count 1>>"
+          3, "<</Type /Page /Parent 2 0 R /MediaBox [0 0 80 60] /Annots [4 0 R]>>"
+          4, "<</Type /Annot /Subtype /FreeText /F 4 /Rect [10 20 60 40] /AP <</N 5 0 R>>>>"
+          5, stream "/Subtype /Form /BBox [10 20 60 40] /Matrix [1 0 0 1 -10 -20] /Resources <</Font <</F0 6 0 R>>>>"
+                 "1 0 0 rg BT /F0 12 Tf 1 0 0 1 18 23 Tm <01> Tj ET"
+          6, "<</Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [.001 0 0 .001 0 0] /FirstChar 1 /LastChar 1 /Widths [1000] /Encoding 7 0 R /CharProcs <</Custom 9 0 R>>>>"
+          7, "<</Type /Encoding /Differences 8 0 R>>"
+          8, "[1 /Custom]"
+          9, stream "" "1000 0 0 0 1000 1000 d1 0 0 1000 1000 re f" ] 1
+
+let freeTextEncodingRegression () =
+    let doc = Pdf.openData (freeTextEncodingFixture ())
+    let pixels = renderPage (RenderOptions.native ()) doc 1 1.0 |> Option.get |> rasterize
+    check "FreeText paints the Type3 CharProc selected by indirect Differences"
+        (pixels.[30*80+24] = Pixel.pack 0uy 0uy 255uy 255uy && pixels.[30*80+35] = 0xffffffffu)
+
 [<EntryPoint>]
 let main _ =
+    test "FreeText appearance with indirect font encoding differences" freeTextEncodingRegression
     test "baseline" (fun () -> assertHello "baseline" (build normal onePage 1))
     JpxRegression.run test check
 
@@ -2406,6 +2471,7 @@ let main _ =
 
     let run (a: Async<'a>) = Async.RunSynchronously a
     let fillOnlyP = -1052  // print, annotate and fill forms; no modify, copy or assemble
+    test "encrypted image stamp names survive the decryption rewrite" encryptedStampRegression
 
     for r in [ 3; 4; 6 ] do
         test $"encryption: R{r} with no user password opens, decrypts strings and streams, and reports permissions" (fun () ->
