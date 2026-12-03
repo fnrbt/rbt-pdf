@@ -282,13 +282,14 @@ let private managedGroup (parent: PdfColor.WorkingSpace) (child: PdfColor.Workin
         else ColorManagedGroup(groupConversion parent target, isolated, knockout, opacity, mode, mask, children)
     | _ -> TransparencyGroup(isolated, knockout, opacity, mode, mask, children)
 
-let rec private renderContent (opts: RenderOptions) (doc: PdfDocument) (resolveColor: PdfObj -> PdfObj -> PdfColor.Space option) (resources: PdfObj) (contentData: byte[]) (initialState: GraphicsState) (initialWorking: PdfColor.WorkingSpace option) (viewport: PageGeometry.Viewport) (scale: float) (depth: int) : Cmd list * CharBox[] =
-            if depth > 32 then invalidOp "PDF content recursion limit exceeded"
+let rec private renderContent opts doc resolveColor resources data initialState initialWorking viewport scale depth =
+    if depth > 32 then invalidOp "PDF content recursion limit exceeded"
+    renderTokens opts doc resolveColor resources (tokenize data) initialState initialWorking viewport scale depth
+
+and private renderTokens (opts: RenderOptions) (doc: PdfDocument) (resolveColor: PdfObj -> PdfObj -> PdfColor.Space option) (resources: PdfObj) (tokens: Token list) (initialState: GraphicsState) (initialWorking: PdfColor.WorkingSpace option) (viewport: PageGeometry.Viewport) (scale: float) (depth: int) : Cmd list * CharBox[] =
             let mutable currentResources = resources
             let mutable defaultCTM = initialState.CTM
             let mutable defaultAlphaIsShape = initialState.AlphaIsShape
-
-            let tokens = tokenize contentData
 
             // Interpreter state
             let stateStack = ResizeArray<GraphicsState>()
@@ -1845,14 +1846,14 @@ let renderPage (opts: RenderOptions) (doc: PdfDocument) (pageNum: int) (scale: f
             let pageH = viewport.Height * scale
             let pageTransform = Matrix3x2.multiply viewport.Transform (Matrix3x2.scale scale scale)
             let resources = Pdf.getPageInheritable doc pageObj "Resources" |> Option.defaultValue (PdfDict Map.empty)
-            let contentData = PageOps.getPageContents doc pageObj
+            let pageTokens = PageOps.getPageContentStreams doc pageObj |> tokenizeStreams
             let pageGroupDict =
                 Pdf.getPageInheritable doc pageObj "Group"
                 |> Option.filter (fun group -> Pdf.dictGet doc "S" group |> Option.map (Pdf.deref doc) = Some (PdfName "Transparency"))
             let pageWorking = pageGroupDict |> Option.bind (groupWorkingSpace doc resolveColor resources)
             let pageCommands, pageChars =
-                if contentData.Length = 0 then [], [||]
-                else renderContent opts doc resolveColor resources contentData defaultState pageWorking viewport scale 0
+                if pageTokens.IsEmpty then [], [||]
+                else renderTokens opts doc resolveColor resources pageTokens defaultState pageWorking viewport scale 0
             let annotationCommands, annotationChars =
                 renderAnnotations opts doc resolveColor pageObj resources pageWorking viewport scale
             let x0, y0, x1, y1 = viewport.Bounds

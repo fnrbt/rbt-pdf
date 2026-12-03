@@ -153,6 +153,29 @@ let predictedImageRegression () =
         check ("predicted RGB image: " + label)
             (pixels.[105] = Pixel.pack 0uy 0uy 255uy 255uy && pixels.[115] = Pixel.pack 0uy 255uy 0uy 255uy)
 
+let joinedOperatorsFixture () =
+    let stream (s: string) = $"<</Length {s.Length}>>\nstream\n{s}\nendstream"
+    build normal
+        [ 1,"<</Type /Catalog /Pages 2 0 R>>"
+          2,"<</Type /Pages /Count 1 /Kids [3 0 R]>>"
+          3,"<</Type /Page /Parent 2 0 R /MediaBox [0 0 40 8] /Resources <</XObject <</Im 8 0 R>>>> /Contents [4 0 R 5 0 R 6 0 R 7 0 R]>>"
+          4,stream "q 16 0 0 8 0 0 cm /Im Do"
+          5,stream "Q"
+          // Do+Q+q has two real junctions. Qq later in this same stream does not.
+          6,stream "q 0 0 1 rg 16 0 8 8 re f Q q 1 0 0 1 24 0 cm Qq 1 0 0 rg 0 0 8 8 re f Q q 8 0 0 8 32 0 cm /Im D"
+          7,stream "o Q"
+          8,"<</Type /XObject /Subtype /Image /Width 2 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 /Length 2>>\nstream\n\x40\xc0\nendstream" ] 1
+
+let joinedOperatorsRegression () =
+    let pixels = joinedOperatorsFixture () |> Pdf.openData |> fun doc ->
+        renderPage (RenderOptions.native ()) doc 1 1.0 |> Option.get |> rasterize
+    let sample x = pixels.[4*40+x]
+    let gray n = Pixel.pack n n n 255uy
+    check "a Do before a separate restore stream paints both samples" (sample 4 = gray 64uy && sample 12 = gray 192uy)
+    check "the next paint restores page coordinates" (sample 20 = Pixel.pack 255uy 0uy 0uy 255uy)
+    check "an unknown word within one stream stays unknown" (sample 28 = Pixel.pack 0uy 0uy 255uy 255uy)
+    check "a valid operator split across streams stays intact" (sample 34 = gray 64uy && sample 38 = gray 192uy)
+
 let joinedContentFixture () =
     let stream (s: string) = $"<</Length {s.Length}>>\nstream\n{s}\nendstream"
     build normal
@@ -1497,6 +1520,8 @@ let private runTests () =
         let cyclic = Rbt.Pdf.Render.Fonts.resolve cmaps doc (resources "CycleA") "F1"
         check "cyclic usecmap retains reachable mappings"
             (cyclic.IsVertical && Rbt.Pdf.Render.Fonts.cid cyclic 0x41 1 = 9))
+
+    test "page content stream junctions distinguish adjacent and split operators" joinedOperatorsRegression
 
     test "page content junctions preserve graphics state and binary data" joinedContentRegression
 
