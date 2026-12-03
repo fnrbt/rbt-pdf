@@ -134,14 +134,17 @@ let decode (data: byte[]) (options: Options) : byte[] option =
                 else
                     let mutable j = if black then 1 else 0
                     while j < reference.Length - 2 && (reference.[j] < x || (reference.[j] = x && not first)) do j <- j + 2
-                    let b1, b2 = reference.[j], reference.[j+1]
+                    let b1 = reference.[j]
                     match mode r with
                     | 10 ->
                         paint (x + readRun r black)
                         change ()
                         paint (x + readRun r black)
                         change ()
-                    | 11 -> paint b2
+                    | 11 ->
+                        // Beyond the last changing element both reference
+                        // colours extend to the imaginary right-hand margin.
+                        paint (if j + 1 < reference.Length then reference.[j+1] else width)
                     | delta -> paint (b1 + delta); change ()
                 first <- false
             changes.Add(width)

@@ -2386,6 +2386,14 @@ let main _ =
         let threw = try Forms.stamp (Pdf.openData (build normal onePage 1)) [ { Page = 2; X = 0.0; Y = 0.0; Text = "x"; Size = 10.0 } ]; false with _ -> true
         check "forms: a missing page is refused" threw)
 
+    test "Group 4 fax: a black run reaches the last reference transition" (fun () ->
+        // VL1 then V0 against an all-white reference; two V0s repeat the row.
+        let opts : Rbt.Pdf.Render.CcittDecode.Options =
+            { K = -1; Columns = 8; Rows = 2; EndOfLine = false
+              EncodedByteAlign = false; EndOfBlock = false; BlackIs1 = false }
+        check "rightmost pixel black on both rows"
+            (Rbt.Pdf.Render.CcittDecode.decode [| 0x5cuy |] opts = Some [| 0xfeuy; 0xfeuy |]))
+
     // ---------------------------------------------------------- encryption
     test "encryption: RC4 matches the published test vector" (fun () ->
         check "encryption: rc4" (bytesToHex (Encryption.rc4 "Key"B "Plaintext"B) = "BBF316E8D940AF0AD3"))
