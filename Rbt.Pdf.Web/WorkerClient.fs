@@ -23,6 +23,7 @@ type Client(bytes: byte[], assetsBase: string) =
     let mutable nextId = 0
     let mutable disposed = false
     let mutable openPromise : JS.Promise<float[][]> option = None
+    let mutable knownSizes : float[][] option = None
     let mutable renderEpoch = 0
     let mutable renderRequestId = 0
 
@@ -64,6 +65,7 @@ type Client(bytes: byte[], assetsBase: string) =
                 emitJsExpr current "$0.terminate()"
                 worker <- null
                 openPromise <- None
+                knownSizes <- None
                 rejectAll message
         emitJsExpr (current, onMessage) "$0.onmessage = $1"
         emitJsExpr (current, onError) "$0.onerror = $1"
@@ -107,11 +109,20 @@ type Client(bytes: byte[], assetsBase: string) =
                     // detached from this thread; reopening must use the same bytes.
                     let copy : byte[] = emitJsExpr retainedBytes "new Uint8Array($0)"
                     let buffer : obj = emitJsExpr copy "$0.buffer"
+                    // A restarted worker receives identical bytes. Its page sizes
+                    // were already calculated and delivered on the first open.
+                    let previousSizes = knownSizes
                     let p =
                         request current false
-                            (fun id -> emitJsExpr (id, copy, assetUrl) "({kind:'open', id:$0, bytes:$1, assetsBase:$2})")
+                            (fun id -> emitJsExpr (id, copy, assetUrl, previousSizes.IsSome) "({kind:'open', id:$0, bytes:$1, assetsBase:$2, skipSizes:$3})")
                             [|buffer|]
-                        |> promiseMap (fun response -> emitJsExpr response "$0.sizes")
+                        |> promiseMap (fun response ->
+                            match previousSizes with
+                            | Some sizes -> sizes
+                            | None ->
+                                let sizes : float[][] = emitJsExpr response "$0.sizes"
+                                if not disposed then knownSizes <- Some sizes
+                                sizes)
                     openPromise <- Some p
                     p
                 with ex -> rejectPromise ex.Message
@@ -153,5 +164,6 @@ type Client(bytes: byte[], assetsBase: string) =
             if not (isNull worker) then emitJsExpr worker "$0.terminate()"
             worker <- null
             openPromise <- None
+            knownSizes <- None
             retainedBytes <- null
             rejectAll "PDF worker disposed"

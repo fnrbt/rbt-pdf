@@ -433,3 +433,37 @@ not universal latency or adversarial-resource bounds.
 - A controlled, post-GC worker comparison on Chinese GEM page 3 retains 42.1%
   less V8 backing storage than 0.1.17 with identical full-canvas pixels and text
   length. This is scoped worker storage, not total browser memory.
+
+## Page latency, image conversion and scheduling (0.1.27)
+
+On a generated 640×480 ICC grayscale scan, converting each distinct packed
+sample once rather than each pixel reduced warm Chromium worker command
+generation from 134 to 49 ms and the render request from 234 to 159 ms.
+On .NET 10, command generation fell from 28.7 to 2.4 ms and commands plus
+raster from 32.4 to 5.4 ms. On a public 700-paint stencil fixture, worker
+render requests fell from 1,488 to 1,248 ms. Lookup storage is per image, at
+most 256 sample slots; only samples actually encountered are converted.
+Full-page RGBA and serialized text boxes matched within each backend on eight
+scan, color, mask, JPX, and text/vector pages. These are warm medians against
+0.1.26-equivalent source, not new full-corpus latency percentiles.
+
+Dispatching the best visible page without another animation-frame wait cut
+warm jumps on a generated 500-page document from 23.3 to 7.3 ms. Replacing an
+interrupted worker no longer rebuilds the same page-size table. It still has
+to start the worker and parse the document. Prefetch remains bounded to one
+outstanding render. Across 65 baseline/candidate browser pairs, canvas pixels
+and selectable text matched, including after cancellation.
+
+Profiles point to different next steps for different documents:
+
+- **JPEG 2000:** on the first page of *The Jungle*, wavelet reconstruction
+  accounted for 2.44 s of 3.07 s in JPX decoding. Check sparse and dense
+  images, tile origins and both transform types before changing the loops.
+- **Reduction and transparency:** a warm 400×400 nested-transparency page
+  spent 472 of 477 ms painting, mostly compositing and reading back surfaces.
+  A downscaled RGB JPEG spent 226 ms in warm paint; browser JPEG preparation
+  was about 0.1 ms. Profile `ImageReduction.prepare` and `knockoutComposite`
+  in their owning renderer packages rather than optimizing worker messages.
+- **Fonts:** a text/vector page spent about 62 ms in the worker font path,
+  including Type 1 parsing/decryption. Measure document-scoped reuse across
+  pages; bound retained data and verify both outlines and selectable text.

@@ -111,10 +111,10 @@ type PageView(container: HTMLElement, sizes: float[][], worker: WorkerClient.Cli
             TextLayer.build textDiv result.Boxes scale dpr
         finally result.Bitmap.close()
 
-    let rec scheduleRender () =
+    let rec scheduleRender fromObserver =
         if not disposed && activePage = 0 && not renderPending && pendingPages.Count > 0 then
             renderPending <- true
-            requestAnimationFrame (fun () ->
+            let dispatch () =
                 renderPending <- false
                 if not disposed && activePage = 0 && pendingPages.Count > 0 then
                     // IntersectionObserver includes a viewport of prefetch margin.
@@ -172,20 +172,23 @@ type PageView(container: HTMLElement, sizes: float[][], worker: WorkerClient.Cli
                                         activePage <- 0
                                         if retry && not disposed && visiblePages.Contains(nextPage) && info.Gen <> generation then
                                             pendingPages.Add(nextPage) |> ignore
-                                        scheduleRender ())
+                                        scheduleRender false)
                                 |> promiseCatch (fun err ->
                                     if not disposed then emitJsExpr err "console.error('PDF render scheduling failed:', $0)"
                                     promiseReturn ())
                                 |> ignore
-                            else scheduleRender ()
-                        else scheduleRender ()) |> ignore
+                            else scheduleRender false
+                        else scheduleRender false
+            // The observer has just reported layout. Dispatch its best page now;
+            // after a worker reply, allow a frame for scrolling before prefetching.
+            if fromObserver then dispatch ()
+            else requestAnimationFrame dispatch |> ignore
 
     let cancelActive () =
         if activePage <> 0 then
             activeAttempt <- activeAttempt + 1
             activePage <- 0
             worker.CancelRender()
-            scheduleRender ()
 
     let observerCallback (entries: obj[]) =
         if not disposed then
@@ -200,7 +203,6 @@ type PageView(container: HTMLElement, sizes: float[][], worker: WorkerClient.Cli
                         visiblePages.Add(pageNum) |> ignore
                         if pages.[idx].Gen <> generation then
                             pendingPages.Add(pageNum) |> ignore
-                            scheduleRender ()
                     else
                         visiblePages.Remove(pageNum) |> ignore
                         pendingPages.Remove(pageNum) |> ignore
@@ -209,6 +211,7 @@ type PageView(container: HTMLElement, sizes: float[][], worker: WorkerClient.Cli
             // Inspect the complete observer batch: a page can leave and re-enter
             // before this callback finishes, in which case its render remains useful.
             if activePage <> 0 && not (visiblePages.Contains activePage) then cancelActive ()
+            scheduleRender true
 
     let setupObserver () =
         if not (isNull observer) then

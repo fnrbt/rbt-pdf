@@ -122,7 +122,13 @@ let private render (id: int) (pageNum: int) (scale: float) : JS.Promise<unit> =
         )
     | _ -> failwith "PDF worker has no open document"
 
-let private openDocument (id: int) (bytes: byte[]) (baseUrl: string) : JS.Promise<unit> =
+let private pageSizes doc =
+    Array.init (Pdf.getPageCount doc) (fun i ->
+        match Pdf.getPage doc (i + 1) |> Option.bind (fun page -> Rbt.Pdf.Render.PageGeometry.tryGet doc (Pdf.deref doc page)) with
+        | Some viewport -> [| viewport.Width; viewport.Height |]
+        | None -> [| 612.0; 792.0 |])
+
+let private openDocument (id: int) (bytes: byte[]) (baseUrl: string) (skipSizes: bool) : JS.Promise<unit> =
     assetsBase <- baseUrl.TrimEnd('/')
     loadAssets assetsBase
     |> promiseBind (fun opts ->
@@ -131,20 +137,11 @@ let private openDocument (id: int) (bytes: byte[]) (baseUrl: string) : JS.Promis
             WebCrypto.decryptIfNeeded bytes |> promiseMap (fun plain -> opts, Pdf.openData plain)
         else promiseReturn (opts, doc))
     |> promiseMap (fun (opts, doc) ->
-        let count = Pdf.getPageCount doc
-        let sizes : float[][] =
-            [| for n in 1 .. count do
-                let w, h =
-                    match Pdf.getPage doc n with
-                    | Some pageRef ->
-                        match Rbt.Pdf.Render.PageGeometry.tryGet doc (Pdf.deref doc pageRef) with
-                        | Some viewport -> viewport.Width, viewport.Height
-                        | None -> 612.0, 792.0
-                    | None -> 612.0, 792.0
-                yield [|w; h|] |]
         options <- Some opts
         document <- Some doc
-        let response : obj = emitJsExpr (id, sizes) "({kind:'opened', id:$0, sizes:$1})"
+        let response : obj =
+            if skipSizes then emitJsExpr id "({kind:'opened', id:$0})"
+            else emitJsExpr (id, pageSizes doc) "({kind:'opened', id:$0, sizes:$1})"
         send response [||])
 
 let private receive (evt: obj) =
@@ -157,7 +154,8 @@ let private receive (evt: obj) =
             | "open" ->
                 let bytes : byte[] = emitJsExpr message "$0.bytes"
                 let baseUrl : string = emitJsExpr message "$0.assetsBase"
-                openDocument id bytes baseUrl
+                let skipSizes : bool = emitJsExpr message "$0.skipSizes === true"
+                openDocument id bytes baseUrl skipSizes
             | "render" ->
                 let page : int = emitJsExpr message "$0.page"
                 let scale : float = emitJsExpr message "$0.scale"

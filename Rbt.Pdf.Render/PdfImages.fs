@@ -308,22 +308,48 @@ let rec decode (decodeJpeg: byte[] -> (int * int * uint32[]) option) (toTarget: 
                 let pixels = Array.zeroCreate<uint32> (w*h)
                 let samples = Array.zeroCreate<int> n
                 let values = Array.zeroCreate<float> n
-                for y in 0 .. h-1 do
-                    for x in 0 .. w-1 do
-                        for c in 0 .. n-1 do
-                            let bit = (x*n+c)*bits
-                            let pos = y*rowBytes + bit/8
-                            let v = if bits = 16 then (int data.[pos] <<< 8) ||| int data.[pos+1] else (int data.[pos] >>> (8-bits-bit%8)) &&& maxSample
-                            samples.[c] <- v
-                            values.[c] <- ranges.[2*c] + float v / float maxSample * (ranges.[2*c+1] - ranges.[2*c])
-                        let mutable masked = key.IsSome
-                        match key with
-                        | Some k -> for c in 0 .. n-1 do if samples.[c] < k.[2*c] || samples.[c] > k.[2*c+1] then masked <- false
-                        | None -> ()
-                        if not masked then
-                            if stencil then
-                                if values.[0] < 0.5 then store pixels (y*w+x) fill.R fill.G fill.B fillK fill.A
-                            else color pixels (y*w+x) cs values 255uy
+                let inline readSample row bit =
+                    let pos = row + bit / 8
+                    if bits = 16 then (int data.[pos] <<< 8) ||| int data.[pos+1]
+                    else (int data.[pos] >>> (8-bits-bit%8)) &&& maxSample
+                let inline setSample c v =
+                    samples.[c] <- v
+                    values.[c] <- ranges.[2*c] + float v / float maxSample * (ranges.[2*c+1] - ranges.[2*c])
+                let inline paint i =
+                    let mutable masked = key.IsSome
+                    match key with
+                    | Some k -> for c in 0 .. n-1 do if samples.[c] < k.[2*c] || samples.[c] > k.[2*c+1] then masked <- false
+                    | None -> ()
+                    if not masked then
+                        if stencil then
+                            if values.[0] < 0.5 then store pixels i fill.R fill.G fill.B fillK fill.A
+                        else color pixels i cs values 255uy
+                if n = 1 && bits <= 8 && w*h > maxSample+1 then
+                    // Each sample always yields the same color, key/stencil coverage and K.
+                    // Only evaluate colors actually used (a tint function may reject other inputs).
+                    let previous = Array.create (maxSample+1) -1
+                    for y in 0 .. h-1 do
+                        let row = y*rowBytes
+                        for x in 0 .. w-1 do
+                            let i = y*w+x
+                            let v = readSample row (x*bits)
+                            let source = previous.[v]
+                            if source < 0 then
+                                setSample 0 v
+                                paint i
+                                previous.[v] <- i
+                            else
+                                pixels.[i] <- pixels.[source]
+                                match fourthPixels with
+                                | Some fourth -> fourth.Value.[i] <- fourth.Value.[source]
+                                | None -> ()
+                else
+                    for y in 0 .. h-1 do
+                        let row = y*rowBytes
+                        for x in 0 .. w-1 do
+                            for c in 0 .. n-1 do
+                                setSample c (readSample row ((x*n+c)*bits))
+                            paint (y*w+x)
                 Some pixels
             | _ -> None
     let explicitMask = imageMask |> Option.bind (function PdfStream _ as mask -> Some mask | _ -> None)
