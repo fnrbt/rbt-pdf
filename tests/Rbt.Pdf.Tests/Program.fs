@@ -374,6 +374,58 @@ module Encrypt =
         sb.Append($"trailer\n<</Size {encNum + 1} /Root 1 0 R /Encrypt {encNum} 0 R /ID [{hex id0} {hex id0}]>>\nstartxref\n{xrefPos}\n%%%%EOF\n") |> ignore
         latin1 (sb.ToString())
 
+// The page tree lives inside one encrypted object stream. A wide direct
+// array and many compressed members exercise both kinds of serial traversal.
+let bulkRc4Fixture () =
+    let stream header (s: string) = $"<<{header} /Length {s.Length}>>\nstream\n{s}\nendstream"
+    let count = 1536
+    let first = 7
+    let last = first + count - 1
+    let xrefNum = last + 1
+    let page n = $"<</Type /Page /Parent 2 0 R /MediaBox [0 0 20 20] /Contents {n} 0 R>>"
+    let index, members = StringBuilder(), StringBuilder()
+    for i in 0 .. count - 1 do
+        index.Append($"{first + i} {members.Length} ") |> ignore
+        members.Append(if i = 0 then page 3 elif i = count - 1 then page 4 else "null").Append('\n') |> ignore
+    let markers = String.replicate 512 "0 "
+    let encrypted =
+        build normal
+            [ 1, $"<</Type /Catalog /Pages 2 0 R /Markers [(first) {markers}(last)]>>"
+              2, $"<</Type /Pages /Kids [{first} 0 R {last} 0 R] /Count 2>>"
+              3, stream "" "1 0 0 rg 5 5 10 10 re f"
+              4, stream "" "0 0 1 rg 5 5 10 10 re f"
+              5, stream $"/Type /ObjStm /N {count} /First {index.Length}" (string index + string members) ] 1
+        |> Encrypt.pdf 3 "" "owner" -1052
+    // The unencrypted incremental xref locates the compressed objects. The
+    // /Prev section supplies all direct objects, including /Encrypt.
+    let baseDoc = Pdf.openData encrypted
+    let prev = (text encrypted).Split("startxref\n").[1].Split('\n').[0]
+    let id = Output.serialize baseDoc.Trailer.["ID"]
+    let entries = ResizeArray<byte>()
+    let entry tag n slot =
+        entries.AddRange [| tag; byte (n >>> 16); byte (n >>> 8); byte n; byte (slot >>> 8); byte slot |]
+    for slot in 0 .. count - 1 do entry 2uy 5 slot
+    entry 1uy encrypted.Length 0
+    let header = $"/Type /XRef /Size {xrefNum + 1} /Index [{first} {count + 1}] /W [1 3 2] /Prev {prev} /Root 1 0 R /Encrypt 6 0 R /ID {id}"
+    let xref = stream header (text (entries.ToArray()))
+    Array.append encrypted (latin1 $"{xrefNum} 0 obj\n{xref}\nendobj\nstartxref\n{encrypted.Length}\n%%%%EOF\n")
+
+let bulkRc4Regression () =
+    let encrypted = bulkRc4Fixture ()
+    let decrypt password = Encryption.decrypt netCrypto password encrypted |> Async.RunSynchronously
+    let result = decrypt ""
+    let doc = Pdf.openData result.Data
+    check "bulk RC4: regular user retains restricted access" (not result.Owner && not result.Permissions.Modify)
+    check "bulk RC4: wrong password rejected"
+        (try decrypt "wrong" |> ignore; false with e -> e.Message = "The password is not correct for this PDF.")
+    check "bulk RC4: both object-stream pages and their encrypted drawing streams survive"
+        (not (Encryption.isEncrypted doc) && Pdf.getPageRefs doc |> List.length = 2
+         && (pageContent doc 1).Contains("1 0 0 rg") && (pageContent doc 2).Contains("0 0 1 rg"))
+    check "bulk RC4: decrypts strings at both ends of the wide direct array"
+        (match Pdf.dictGet doc "Markers" (PdfIndirect (1, 0)) with
+         | Some (PdfArray values) -> List.head values = PdfString "first"B && List.last values = PdfString "last"B
+         | _ -> false)
+
 // Same annotation-only page for a valid encrypted PDF and an old writer that
 // emitted bare '#' in names. Both its dictionary and its content use the image name.
 let stampFixture stampName imageName left =
@@ -469,8 +521,7 @@ let symbolicCmapRegression () =
     check "Windows Symbol byte codes select left/right glyphs" (row 20 = [true; false; false; true])
     check "nonsymbolic WinAnsi A/B still select Unicode right/left glyphs" (row 50 = [false; true; true; false])
 
-[<EntryPoint>]
-let main _ =
+let private runTests () =
     test "FreeText appearance with indirect font encoding differences" freeTextEncodingRegression
     test "baseline" (fun () -> assertHello "baseline" (build normal onePage 1))
     JpxRegression.run test check
@@ -2594,6 +2645,7 @@ let main _ =
     let run (a: Async<'a>) = Async.RunSynchronously a
     let fillOnlyP = -1052  // print, annotate and fill forms; no modify, copy or assemble
     test "encrypted image stamp names survive the decryption rewrite" encryptedStampRegression
+    test "encryption: RC4 opens a wide document with encrypted object streams" bulkRc4Regression
 
     for r in [ 3; 4; 6 ] do
         test $"encryption: R{r} with no user password opens, decrypts strings and streams, and reports permissions" (fun () ->
@@ -2658,3 +2710,11 @@ let main _ =
     else
         printfn "all passed"
         0
+
+[<EntryPoint>]
+let main args =
+    match args with
+    | [| "--write-bulk-rc4-fixture"; file |] ->
+        IO.File.WriteAllBytes(file, bulkRc4Fixture ())
+        0
+    | _ -> runTests ()

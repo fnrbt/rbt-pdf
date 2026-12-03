@@ -1,0 +1,43 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Encrypted object stream worker regression</title>
+<pre id="result">Running…</pre>
+<script type="module">
+// Build the package, then generate the deterministic input under this test's results/:
+// dotnet run --project tests/Rbt.Pdf.Tests -- --write-bulk-rc4-fixture tests/render-corpus/results/bulk-rc4.pdf
+const worker = new Worker('../../dist/WorkerRuntime.js', {type: 'module'});
+const check = (condition, message) => { if (!condition) throw Error(message); };
+function request(message, transfer = []) {
+  return new Promise((resolve, reject) => {
+    worker.onerror = e => reject(Error(e.message));
+    worker.onmessage = ({data}) => data.kind === 'error' ? reject(Error(data.message)) : resolve(data);
+    worker.postMessage(message, transfer);
+  });
+}
+try {
+  const response = await fetch('./results/bulk-rc4.pdf');
+  check(response.ok, 'Generate the synthetic bulk-rc4.pdf fixture first.');
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  const opened = await request({kind: 'open', id: 1, bytes, assetsBase: new URL('../../assets', location.href).href}, [bytes.buffer]);
+  check(opened.kind === 'opened' && opened.sizes.length === 2, 'Expected two decrypted pages');
+  for (const page of [1, 2]) {
+    const {bitmap, width, height} = await request({kind: 'render', id: page + 1, page, scale: 1});
+    check(width === 20 && height === 20, 'Unexpected page dimensions');
+    const ctx = new OffscreenCanvas(width, height).getContext('2d');
+    ctx.fillStyle = 'white'; ctx.fillRect(0, 0, width, height);
+    ctx.drawImage(bitmap, 0, 0); bitmap.close();
+    const {data} = ctx.getImageData(0, 0, width, height);
+    for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+      const inside = x >= 5 && x < 15 && y >= 5 && y < 15, i = 4 * (y * width + x);
+      check(data[i] === (inside && page === 2 ? 0 : 255) && data[i + 1] === (inside ? 0 : 255)
+        && data[i + 2] === (inside && page === 1 ? 0 : 255), `Incorrect page ${page} pixel at ${x},${y}`);
+    }
+  }
+  window.bulkRc4Regression = {done: true, ok: true};
+} catch (error) {
+  window.bulkRc4Regression = {done: true, ok: false, error: String(error)};
+} finally {
+  worker.terminate();
+  document.querySelector('#result').textContent = JSON.stringify(window.bulkRc4Regression);
+}
+</script>

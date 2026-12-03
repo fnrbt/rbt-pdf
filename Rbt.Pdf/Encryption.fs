@@ -2,6 +2,9 @@ namespace Rbt.Pdf
 
 open System
 open System.Text
+#if FABLE_COMPILER
+open Fable.Core
+#endif
 
 /// Opening encrypted PDFs (the standard security handler, ISO 32000-2 7.6).
 ///
@@ -205,13 +208,27 @@ module Encryption =
     let private padPassword (password: byte[]) =
         Array.append (take 32 password) (Array.sub padding 0 (32 - min 32 password.Length))
 
+    // Fable's Async.For chains continuations when a provider completes inline
+    // (notably browser MD5 and RC4). Give each async iteration a fresh JS stack.
+    // Await serially: object streams must be decrypted before their members.
+    let private iterAsync (items: seq<'a>) (work: 'a -> Async<unit>) = async {
+#if FABLE_COMPILER
+        let! ct = Async.CancellationToken
+        for item in items do
+            do! Async.StartAsPromise(work item, ct) |> Async.AwaitPromise
+#else
+        for item in items do
+            do! work item
+#endif
+    }
+
     let private md5Iterated (crypto: Crypto) (h: Handler) (input: byte[]) = async {
         let! first = crypto.Md5 input
         let mutable hash = first
         if h.R >= 3 then
-            for _ in 1 .. 50 do
+            do! iterAsync (seq { 1 .. 50 }) (fun _ -> async {
                 let! next = crypto.Md5 (take h.KeyLength hash)
-                hash <- next
+                hash <- next })
         return take h.KeyLength hash }
 
     /// Algorithm 2: the file key from a (padded) user password.
@@ -344,9 +361,9 @@ module Encryption =
             return PdfString plain
         | PdfArray items ->
             let out = ResizeArray<PdfObj>()
-            for item in items do
+            do! iterAsync items (fun item -> async {
                 let! item = decryptStrings decrypt item
-                out.Add item
+                out.Add item })
             return PdfArray (List.ofSeq out)
         | PdfDict d ->
             let! d = decryptMap decrypt d
@@ -358,9 +375,9 @@ module Encryption =
 
     and private decryptMap decrypt (d: Map<string, PdfObj>) = async {
         let mutable out = Map.empty
-        for KeyValue (k, v) in d do
+        do! iterAsync d (fun (KeyValue (k, v)) -> async {
             let! v = decryptStrings decrypt v
-            out <- Map.add k v out
+            out <- Map.add k v out })
         return out }
 
     let private typeName (h: Map<string, PdfObj>) =
@@ -370,16 +387,17 @@ module Encryption =
 
     // ---- Writing the unencrypted file ----
 
-    let private rewrite (doc: PdfDocument) (header: string) (objects: (int * int * PdfObj) list) =
+    let private rewrite (doc: PdfDocument) (header: string) (objects: seq<int * int * PdfObj>) =
         let sb = StringBuilder()
         sb.Append(header).Append("\n%\xe2\xe3\xcf\xd3\n") |> ignore
         let positions = Collections.Generic.Dictionary<int, int * int>()
+        let mutable size = 1
         for num, gen, obj in objects do
+            size <- max size (num + 1)
             positions.[num] <- (sb.Length, gen)
             sb.Append(num).Append(' ').Append(gen).Append(" obj\n") |> ignore
             Output.serializeTo sb obj
             sb.Append("\nendobj\n") |> ignore
-        let size = (objects |> List.fold (fun m (n, _, _) -> max m n) 0) + 1
         let xrefPos = sb.Length
         sb.Append("xref\n0 ").Append(size).Append('\n') |> ignore
         sb.Append("0000000000 65535 f \n") |> ignore
@@ -397,6 +415,25 @@ module Encryption =
         Output.serializeTo sb (PdfDict trailer)
         sb.Append("\nstartxref\n").Append(xrefPos).Append("\n%%EOF\n") |> ignore
         latin1Bytes (sb.ToString())
+
+    // These passes do no asynchronous work. In particular, even a sparse
+    // xref or a large object stream must not create one continuation per slot.
+    let private decryptedObjects doc (original: XRefEntry[]) encryptNum =
+        for num in 1 .. original.Length - 1 do
+            match original.[num] with
+            | Compressed _ as entry -> doc.XRef.[num] <- entry
+            | _ -> ()
+        seq {
+            for num in 1 .. original.Length - 1 do
+                match original.[num], doc.XRef.[num] with
+                | InUse (_, gen, _), InUse (_, _, Some obj) when num <> encryptNum ->
+                    match obj with
+                    | PdfStream (header, _) when (let t = typeName header in t = "XRef" || t = "ObjStm") -> ()
+                    | _ -> yield num, gen, obj
+                | Compressed _, _ ->
+                    let obj = try Pdf.deref doc (PdfIndirect (num, 0)) with _ -> PdfNull
+                    yield num, 0, obj
+                | _ -> () }
 
     /// The document unencrypted, opened with `password` (the user or owner
     /// password; "" opens a file that has no user password). Fails when the
@@ -421,53 +458,31 @@ module Encryption =
                 // object streams are not (their stream is). Decrypt the direct
                 // objects first so object streams then decode.
                 let original = Array.copy doc.XRef
-                let decrypted = Collections.Generic.Dictionary<int, int * PdfObj>()
-                for num in 1 .. original.Length - 1 do
-                    match original.[num] with
-                    | InUse (pos, gen, _) when num <> encryptNum ->
-                        let obj = try Pdf.deref doc (PdfIndirect (num, gen)) with _ -> PdfNull
-                        let! strKey = objectKey crypto h fileKey h.StringMethod num gen
-                        let strings = decryptBytes crypto h.StringMethod strKey
-                        let! obj =
-                            match obj with
-                            | PdfStream (header, raw) when typeName header = "XRef" ->
-                                async { return PdfStream (header, raw) }
-                            | PdfStream (header, raw) ->
-                                async {
-                                    let! header = decryptMap strings header
-                                    let skip = typeName header = "Metadata" && not h.EncryptMetadata
-                                    let! stmKey = objectKey crypto h fileKey h.StreamMethod num gen
-                                    let! plain = if skip then async { return raw } else decryptBytes crypto h.StreamMethod stmKey raw
-                                    return PdfStream (header, plain) }
-                            | other -> decryptStrings strings other
-                        decrypted.[num] <- (gen, obj)
-                        doc.XRef.[num] <- InUse (pos, gen, Some obj)
-                    | _ -> ()
-                // deref may have cached compressed objects (read from still
-                // encrypted object streams) while resolving lengths: reread them.
-                for num in 1 .. original.Length - 1 do
-                    match original.[num] with
-                    | Compressed _ as e -> doc.XRef.[num] <- e
-                    | _ -> ()
-                let objects = ResizeArray<int * int * PdfObj>()
-                for num in 1 .. original.Length - 1 do
-                    match original.[num] with
-                    | InUse _ ->
-                        match decrypted.TryGetValue num with
-                        | true, (gen, obj) ->
-                            match obj with
-                            | PdfStream (header, _) when (let t = typeName header in t = "XRef" || t = "ObjStm") -> ()
-                            | _ -> objects.Add((num, gen, obj))
-                        | _ -> ()
-                    | Compressed _ ->
-                        let obj = try Pdf.deref doc (PdfIndirect (num, 0)) with _ -> PdfNull
-                        objects.Add((num, 0, obj))
-                    | Free _ -> ()
+                let direct = seq {
+                    for num in 1 .. original.Length - 1 do
+                        match original.[num] with
+                        | InUse (pos, gen, _) when num <> encryptNum -> yield num, pos, gen
+                        | _ -> () }
+                do! iterAsync direct (fun (num, pos, gen) -> async {
+                    let obj = try Pdf.deref doc (PdfIndirect (num, gen)) with _ -> PdfNull
+                    let! strKey = objectKey crypto h fileKey h.StringMethod num gen
+                    let strings = decryptBytes crypto h.StringMethod strKey
+                    let! obj =
+                        match obj with
+                        | PdfStream (header, _) when typeName header = "XRef" -> async.Return obj
+                        | PdfStream (header, raw) -> async {
+                            let! header = decryptMap strings header
+                            let skip = typeName header = "Metadata" && not h.EncryptMetadata
+                            let! stmKey = objectKey crypto h fileKey h.StreamMethod num gen
+                            let! plain = if skip then async.Return raw else decryptBytes crypto h.StreamMethod stmKey raw
+                            return PdfStream (header, plain) }
+                        | other -> decryptStrings strings other
+                    doc.XRef.[num] <- InUse (pos, gen, Some obj) })
                 let header =
                     let line = bytesToAsciiRange doc.Data 0 (min 8 doc.Data.Length)
                     if line.StartsWith "%PDF-" then line.TrimEnd('\r', '\n', ' ') else "%PDF-1.7"
                 return {
-                    Data = rewrite doc header (List.ofSeq objects)
+                    Data = rewrite doc header (decryptedObjects doc original encryptNum)
                     Permissions = if owner then allPermissions else permissions h.P
                     Owner = owner }
     }
