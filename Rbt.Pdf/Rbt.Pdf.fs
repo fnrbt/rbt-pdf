@@ -755,14 +755,28 @@ module Streams =
                             if dict.Count + 1 >= (1 <<< codeWidth) && codeWidth < 12 then
                                 codeWidth <- codeWidth + 1
             out.ToArray()
+        | "RunLengthDecode" | "RL" ->
+            let result = ResizeArray<byte>()
+            let mutable i = 0
+            while i < data.Length && data.[i] <> 128uy do
+                let n = int data.[i]
+                i <- i + 1
+                if n < 128 then
+                    let amount = min (n + 1) (data.Length - i)
+                    for j in 0 .. amount - 1 do result.Add(data.[i+j])
+                    i <- i + amount
+                elif i < data.Length then
+                    for _ in 1 .. 257 - n do result.Add(data.[i])
+                    i <- i + 1
+            result.ToArray()
         | _ -> data
 
     // Reverse a PNG (Predictor 10-15) or TIFF (Predictor 2) predictor that was
     // applied before compression. Many PDFs predict xref/object/content streams
     // to improve Flate ratios; without reversing it the bytes are meaningless.
-    let private applyPredictor (parms: Map<string, PdfObj>) (data: byte[]) : byte[] =
+    let private applyPredictor resolve (parms: Map<string, PdfObj>) (data: byte[]) : byte[] =
         let dictInt key dflt =
-            match Map.tryFind key parms with Some (PdfInt n) -> int n | _ -> dflt
+            match Map.tryFind key parms |> Option.map resolve with Some (PdfInt n) -> int n | _ -> dflt
         let predictor = dictInt "Predictor" 1
         if predictor < 2 || data.Length = 0 then data
         else
@@ -814,24 +828,39 @@ module Streams =
                     Array.blit out dst prevRow 0 rowLen
                 out
 
-    let decodeStream (header: Map<string, PdfObj>) (data: byte[]) =
+    /// Decode a stream, or the prefix before an image codec. Each filter owns
+    /// its matching DecodeParms slot; null slots still consume a position.
+    let decodeFilters resolve filters (header: Map<string, PdfObj>) data =
+        let rec loop bytes fs ps =
+            match fs with
+            | [] -> bytes
+            | f :: rest ->
+                let p, tail = match ps with head :: tail -> head, tail | [] -> PdfNull, []
+                let decoded = decompress f bytes
+                let result =
+                    match f with
+                    | "FlateDecode" | "Fl" | "LZWDecode" | "LZW" ->
+                        match resolve p with
+                        | PdfDict d -> applyPredictor resolve d decoded
+                        | _ -> decoded
+                    | _ -> decoded
+                loop result rest tail
+        match Map.tryFind "DecodeParms" header |> Option.orElseWith (fun () -> Map.tryFind "DP" header) |> Option.map resolve with
+        | Some (PdfArray ps) -> loop data filters ps
+        | Some p -> loop data filters [p]
+        | None -> List.fold (fun bytes f -> decompress f bytes) data filters
+
+    let decodeStreamWith resolve (header: Map<string, PdfObj>) (data: byte[]) =
         let filters =
-            match Map.tryFind "Filter" header with
+            match Map.tryFind "Filter" header |> Option.map resolve with
             | Some (PdfName f) -> [f]
             | Some (PdfArray arr) ->
-                arr |> List.choose (function PdfName f -> Some f | _ -> None)
+                arr |> List.choose (fun v -> match resolve v with PdfName f -> Some f | _ -> None)
             | _ -> []
-        let decoded = filters |> List.fold (fun d f -> decompress f d) data
-        // Apply the predictor from DecodeParms (a.k.a. DP), if any. For an array of
-        // parms (one per filter) the predictor lives in the sole dict entry.
-        let parms =
-            match Map.tryFind "DecodeParms" header |> Option.orElse (Map.tryFind "DP" header) with
-            | Some (PdfDict d) -> Some d
-            | Some (PdfArray arr) -> arr |> List.tryPick (function PdfDict d -> Some d | _ -> None)
-            | _ -> None
-        match parms with
-        | Some d -> applyPredictor d decoded
-        | None -> decoded
+        decodeFilters resolve filters header data
+
+    // Bootstrap cross-reference streams have direct decoding parameters.
+    let decodeStream header data = decodeStreamWith id header data
 
 module Pdf =
     open Lexer
@@ -1070,7 +1099,7 @@ module Pdf =
                     let stream = deref doc (PdfIndirect (streamObj, 0))
                     match stream with
                     | PdfStream (header, rawData) ->
-                        let decoded = Streams.decodeStream header rawData
+                        let decoded = Streams.decodeStreamWith (deref doc) header rawData
                         let n =
                             match Map.tryFind "N" header with
                             | Some (PdfInt n) -> int n
@@ -1267,7 +1296,7 @@ module Pdf =
 
     let getStreamData (doc: PdfDocument) (obj: PdfObj) =
         match deref doc obj with
-        | PdfStream (header, data) -> Streams.decodeStream header data
+        | PdfStream (header, data) -> Streams.decodeStreamWith (deref doc) header data
         | _ -> Array.empty
 
 module Output =

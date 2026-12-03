@@ -29,32 +29,11 @@ let private standardFilter = function
     | "FlateDecode" | "Fl" | "LZWDecode" | "LZW" | "ASCIIHexDecode" | "AHx" | "ASCII85Decode" | "A85" | "RunLengthDecode" | "RL" -> true
     | _ -> false
 
-let private runLength (data: byte[]) =
-    let result = ResizeArray<byte>()
-    let mutable i = 0
-    let mutable doneData = false
-    while i < data.Length && not doneData do
-        let n = int data.[i]
-        i <- i + 1
-        if n = 128 then doneData <- true
-        elif n < 128 then
-            let amount = min (n + 1) (data.Length - i)
-            for j in 0 .. amount - 1 do result.Add(data.[i+j])
-            i <- i + amount
-        elif i < data.Length then
-            for _ in 1 .. 257 - n do result.Add(data.[i])
-            i <- i + 1
-    result.ToArray()
-
 let private dataFor doc obj fs =
     match Pdf.deref doc obj with
     | PdfStream (header, raw) ->
         if List.isEmpty fs then raw
-        else
-            let decoded = fs |> List.fold (fun data f ->
-                if f = "RunLengthDecode" || f = "RL" then runLength data
-                else Streams.decompress f data) raw
-            Streams.decodeStream (Map.remove "Filter" header) decoded
+        else Streams.decodeFilters (Pdf.deref doc) fs header raw
     | _ -> [||]
 
 let private decodeArray doc obj n defaults =

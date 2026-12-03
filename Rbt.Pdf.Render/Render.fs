@@ -514,12 +514,12 @@ let rec private renderContent (opts: RenderOptions) (doc: PdfDocument) (resolveC
             let fourthColor value (original: Color) = Color.rgba value value value original.A
             let noPaint source = source |> Option.exists (fun (space, _) -> PdfColor.isNoPaint space)
             let initialColorSource name previous =
-                let needsReset space = PdfColor.isSeparation space || PdfColor.isNoPaint space
+                let needsReset space = PdfColor.isTintSpace space || PdfColor.isNoPaint space
                 resolveColorName name
                 |> Option.filter (fun space -> needsReset space || (previous |> Option.exists (fun (old, _) -> needsReset old)))
                 |> Option.map (fun space ->
                     let values =
-                        if PdfColor.isSeparation space then [|1.0|]
+                        if PdfColor.isTintSpace space then Array.create (PdfColor.components space) 1.0
                         else
                             let count = PdfColor.components space
                             let limits = PdfColor.ranges space

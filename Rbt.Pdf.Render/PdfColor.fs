@@ -14,22 +14,27 @@ type Space =
     | Lab of struct(float * float * float) * float[]
     | Icc of Icc.Profile * float[] * PdfObj
     | Indexed of int * Space * float[][]
-    | Separation of bool * Space * PdfFunctions.Function
+    | Tint of noPaint: bool * alternate: Space * transform: PdfFunctions.Function
 let isIndexed = function Indexed _ -> true | _ -> false
 let isIcc = function Icc _ -> true | _ -> false
 let isDeviceGray = function Gray -> true | _ -> false
 let device = function 1 -> Some Gray | 3 -> Some Rgb | 4 -> Some Cmyk | _ -> None
 
-let components = function Gray | CalGray _ | Separation _ -> 1 | Rgb | CalRgb _ | Lab _ -> 3 | Cmyk -> 4 | Icc (p,_,_) -> Icc.components p | Indexed _ -> 1
+let components = function Gray | CalGray _ | Indexed _ -> 1 | Rgb | CalRgb _ | Lab _ -> 3 | Cmyk -> 4 | Icc (p,_,_) -> Icc.components p | Tint (_,_,fn) -> fn.Inputs
 /// /None denotes absence of marking, not a transparent paint object.
 let rec isNoPaint = function
-    | Separation (true, _, _) -> true
+    | Tint (true, _, _) -> true
     | Indexed (_, baseSpace, _) -> isNoPaint baseSpace
     | _ -> false
-let isSeparation = function Separation _ -> true | _ -> false
+let isTintSpace = function Tint _ -> true | _ -> false
 let private clamp v = max 0.0 (min 1.0 v)
 let private channel v = byte (int (clamp v * 255.0 + 0.5))
 let private number = function PdfInt n -> Some (float n) | PdfReal n when not (Double.IsNaN n || Double.IsInfinity n) -> Some n | _ -> None
+
+// A DeviceN transform has one [0,1] domain interval per colorant. EvalN
+// clips those inputs to the function domain before evaluating the alternate.
+let private applyTints (fn: PdfFunctions.Function) (values: float[]) =
+    if fn.Inputs = 1 then fn.Eval (clamp values.[0]) else fn.EvalN values
 
 let private bounds = function
     | Icc (_, ranges, _) | Lab (_,ranges) -> ranges
@@ -80,8 +85,8 @@ let rec toRgb space (values: float[]) : struct(byte * byte * byte) =
             let index = max 0 (min hi (int (values.[0]+0.5)))
             let struct(r,g,b) = toRgb baseSpace palette.[index]
             struct(float r / 255.0, float g / 255.0, float b / 255.0)
-        | Separation (_, alternate, tint) ->
-            let struct(r,g,b) = toRgb alternate (tint.Eval (clamp values.[0]))
+        | Tint (_, alternate, tint) ->
+            let struct(r,g,b) = toRgb alternate (applyTints tint values)
             struct(float r / 255.0, float g / 255.0, float b / 255.0)
     struct(channel r,channel g,channel b)
 
@@ -207,7 +212,7 @@ let rec private toPcs space (values: float[]) =
     | Indexed (hi,baseSpace,palette) ->
         let index = max 0 (min hi (int (values.[0]+0.5)))
         toPcs baseSpace palette.[index]
-    | Separation (_,alternate,tint) -> toPcs alternate (tint.Eval (clamp values.[0]))
+    | Tint (_,alternate,tint) -> toPcs alternate (applyTints tint values)
 
 /// Convert before quantization, without routing an out-of-gamut source through sRGB.
 /// Preserve all four encoded components when the target is a CMYK blending
@@ -219,7 +224,7 @@ let rec toWorkingCmyk (target: WorkingSpace) space (values: float[]) =
     | None -> invalidArg "target" "PDF blending target is not four-channel"
     | Some (_, inverse) ->
         match space with
-        | Separation (_,alternate,tint) -> toWorkingCmyk target alternate (tint.Eval (clamp values.[0]))
+        | Tint (_,alternate,tint) -> toWorkingCmyk target alternate (applyTints tint values)
         | Cmyk when target.ProfileSource.IsNone ->
             struct(channel (clamp values.[0]),channel (clamp values.[1]),
                    channel (clamp values.[2]),channel (clamp values.[3]))
@@ -237,9 +242,9 @@ let rec toWorkingCmyk (target: WorkingSpace) space (values: float[]) =
 let rec toWorkingRgb (target: WorkingSpace) space (values: float[]) =
     if isNull values || values.Length < components space then invalidArg "values" "PDF color component count mismatch"
     elif target.FourChannel.IsSome then invalidArg "target" "Four-channel blending requires toWorkingCmyk"
-    elif (match space with Separation _ -> true | _ -> false) then
+    elif isTintSpace space then
         match space with
-        | Separation (_,alternate,tint) -> toWorkingRgb target alternate (tint.Eval (clamp values.[0]))
+        | Tint (_,alternate,tint) -> toWorkingRgb target alternate (applyTints tint values)
         | _ -> failwith "unreachable"
     elif target.IsDisplay then toRgb space values
     elif (match space with Icc (_,_,source) -> sameIccSource target source | _ -> false) then
@@ -282,13 +287,30 @@ let private resolveCore parseProfile (doc: PdfDocument) (resources: PdfObj) (col
             |> Option.bind (Pdf.dictGet doc name)
             |> Option.bind (parse (depth+1))
         | PdfArray (head :: rest) ->
+            let tintSpace colorants noPaint alternate transform =
+                match parse (depth+1) alternate, PdfFunctions.tryParse doc transform with
+                | Some alternate, Some tint
+                    when (match alternate with Indexed _ | Tint _ -> false | _ -> true)
+                         && tint.Inputs = colorants && tint.Outputs = components alternate ->
+                    Some (Tint(noPaint, alternate, tint))
+                | _ -> None
             match Pdf.deref doc head, rest with
             | PdfName "Separation", [name; alternate; transform] ->
-                match Pdf.deref doc name, parse (depth+1) alternate, PdfFunctions.tryParse doc transform with
-                | PdfName name, Some alternate, Some tint
-                    when (match alternate with Indexed _ | Separation _ -> false | _ -> true)
-                         && tint.Inputs = 1 && tint.Outputs = components alternate ->
-                    Some (Separation((name = "None"), alternate, tint))
+                match Pdf.deref doc name with
+                | PdfName name -> tintSpace 1 (name = "None") alternate transform
+                | _ -> None
+            | PdfName "DeviceN", [names; alternate; transform]
+            | PdfName "DeviceN", [names; alternate; transform; _] ->
+                // Composite output uses the alternate tint transform, including
+                // for NChannel spaces with optional process/spot attributes.
+                let rec colorants n allNone = function
+                    | [] -> if n = 0 then None else tintSpace n allNone alternate transform
+                    | x :: xs ->
+                        match Pdf.deref doc x with
+                        | PdfName name when name <> "All" -> colorants (n+1) (allNone && name = "None") xs
+                        | _ -> None
+                match Pdf.deref doc names with
+                | PdfArray xs -> colorants 0 true xs
                 | _ -> None
             | PdfName ("Indexed" | "I"), baseSpace :: high :: lookup :: _ ->
                 match parse (depth+1) baseSpace, number (Pdf.deref doc high) with

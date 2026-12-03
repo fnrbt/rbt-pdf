@@ -118,6 +118,67 @@ let rasterize (cmds, width, height, _) =
     backend.Submit (Clear Color.white :: cmds)
     backend.Finish () |> Framebuffer.tryGetArray |> Option.get
 
+let predictedImageFixtures () =
+    let flate (bytes: byte[]) =
+        use output = new IO.MemoryStream()
+        do
+            use stream = new IO.Compression.ZLibStream(output, IO.Compression.CompressionLevel.Fastest, true)
+            stream.Write(bytes, 0, bytes.Length)
+        output.ToArray()
+    // One PNG Sub row containing red then green, with three components per pixel.
+    let rgb = flate [|1uy;255uy;0uy;0uy;1uy;255uy;0uy|]
+    let parms = "<</Predictor 15 /Columns 2 /Colors 3>>"
+    let hex = latin1 "FF000000FF00"
+    let predictedHex = Array.init (hex.Length+1) (fun i ->
+        if i = 0 then 1uy elif i = 1 then hex.[0] else hex.[i-1] - hex.[i-2])
+    let cases =
+        [ "direct", "/FlateDecode", parms, rgb
+          "indirect", "/FlateDecode", "6 0 R", rgb
+          "array-last", "[/ASCIIHexDecode /FlateDecode]", "[null 6 0 R]", latin1 (Convert.ToHexString(rgb) + ">")
+          "array-first", "[/FlateDecode /ASCIIHexDecode]", "[7 0 R null]", flate predictedHex ]
+    let content = "20 0 0 10 0 0 cm /Im Do"
+    cases |> List.map (fun (label, filter, dp, data) ->
+        let image = $"<</Type /XObject /Subtype /Image /Width 2 /Height 1 /BitsPerComponent 8 /ColorSpace /DeviceRGB /Filter {filter} /DecodeParms {dp} /Length {data.Length}>>\nstream\n{text data}\nendstream"
+        label, build normal
+            [ 1,"<</Type /Catalog /Pages 2 0 R>>"
+              2,"<</Type /Pages /Count 1 /Kids [3 0 R]>>"
+              3,"<</Type /Page /Parent 2 0 R /MediaBox [0 0 20 10] /Contents 4 0 R /Resources <</XObject <</Im 5 0 R>>>>>>"
+              4,$"<</Length {content.Length}>>\nstream\n{content}\nendstream"
+              5,image; 6,parms; 7,"<</Predictor 15 /Columns 12>>" ] 1)
+
+let predictedImageRegression () =
+    for label, bytes in predictedImageFixtures () do
+        let doc = Pdf.openData bytes
+        let pixels = renderPage (RenderOptions.native ()) doc 1 1.0 |> Option.get |> rasterize
+        check ("predicted RGB image: " + label)
+            (pixels.[105] = Pixel.pack 0uy 0uy 255uy 255uy && pixels.[115] = Pixel.pack 0uy 255uy 0uy 255uy)
+
+let deviceNShadingFixture () =
+    let tint = "{ 0 }" // Map independent tints (u, v) to RGB (u, v, 0).
+    let colors = "[/DeviceN [/Warm /Cool] /DeviceRGB 6 0 R << /Subtype /DeviceN >>]"
+    let fn = "<</FunctionType 2 /Domain [0 1] /C0 [1 0] /C1 [0 1] /N 1>>"
+    let shading = $"<</ShadingType 2 /ColorSpace 7 0 R /Coords [0 0 100 0] /Function {fn}>>"
+    let content = "q 0 10 100 30 re W n /Gradient sh Q /Inks cs 0 0 10 10 re f 0.25 0.75 scn 10 0 10 10 re f"
+    build normal
+        [ 1,"<</Type /Catalog /Pages 2 0 R>>"
+          2,"<</Type /Pages /Count 1 /Kids [3 0 R]>>"
+          3,"<</Type /Page /Parent 2 0 R /MediaBox [0 0 100 40] /Contents 4 0 R /Resources <</Shading <</Gradient 5 0 R>> /ColorSpace <</Inks 7 0 R>>>>>>"
+          4,$"<</Length {content.Length}>>\nstream\n{content}\nendstream"
+          5,shading
+          6,$"<</FunctionType 4 /Domain [0 1 0 1] /Range [0 1 0 1 0 1] /Length {tint.Length}>>\nstream\n{tint}\nendstream"
+          7,colors ] 1
+
+let deviceNShadingRegression () =
+    let doc = deviceNShadingFixture () |> Pdf.openData
+    let pixels = renderPage (RenderOptions.native ()) doc 1 1.0 |> Option.get |> rasterize
+    for x in [10;50;90] do
+        let p = pixels.[2000+x]
+        let g = int ((float x+0.5)*255.0/100.0)
+        check $"DeviceN gradient mixes independent tints at {x}"
+            (abs(int (Pixel.r p) - (255-g)) < 3 && abs(int (Pixel.g p) - g) < 3 && Pixel.b p = 0uy)
+    check "DeviceN initially sets every tint to one" (pixels.[3505] = Pixel.pack 0uy 255uy 255uy 255uy)
+    check "DeviceN path uses both explicit tints" (pixels.[3515] = Pixel.pack 0uy 191uy 64uy 255uy)
+
 let near expected actual = abs (expected - actual) < 0.0001
 
 let testFont = "/Font <</F1 <</Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 66 /Widths [500 250]>>>>"
@@ -1331,6 +1392,8 @@ let main _ =
         check "cyclic usecmap retains reachable mappings"
             (cyclic.IsVertical && Rbt.Pdf.Render.Fonts.cid cyclic 0x41 1 = 9))
 
+    test "DeviceN shading and path tint colors" deviceNShadingRegression
+
     test "Separation tints preserve alternate components and no-paint shape" (fun () ->
         let doc = Pdf.openData (build normal onePage 1)
         let numbers xs = PdfArray (xs |> List.map PdfReal)
@@ -2108,6 +2171,8 @@ let main _ =
         check "radial centre is red at lower page location" (Pixel.r centre > 230uy && Pixel.b centre < 25uy)
         check "radial interpolation reaches midpoint" (abs (int (Pixel.r middle) - 128) < 20 && abs (int (Pixel.b middle) - 128) < 20)
         check "radial default extension leaves exterior white" (pixels.[30 * 100 + 50] = Pixel.fromColorPremul Color.white))
+
+    test "predicted images resolve parameters at the corresponding filter" predictedImageRegression
 
     test "renderer affine image orientation" (fun () ->
         let bytes = "\xff\x00\x00\x00\xff\x00\x00\x00\xff\xff\xff\x00"
