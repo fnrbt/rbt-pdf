@@ -260,7 +260,7 @@ let resolve (cmaps: Map<string, byte[]>) (doc: PdfDocument) (resources: PdfObj) 
         |> Option.orElseWith (fun () -> encoding.WMode)
         |> Option.defaultValue 0
     let symbolic =
-        match get "FontDescriptor" |> Option.bind (Pdf.dictGet doc "Flags") with
+        match get "FontDescriptor" |> Option.bind (Pdf.dictGet doc "Flags") |> Option.map (Pdf.deref doc) with
         | Some (PdfInt flags) -> flags &&& 4L <> 0L
         | _ -> false
     let unicodeGlyphs =

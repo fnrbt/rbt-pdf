@@ -2165,7 +2165,7 @@ module FontResolve =
     // ── Font Helpers ────────────────────────────────────────
 
 
-    let private parseFontCmap (data: byte[]) : int[] option =
+    let private parseFontCmap symbolic (data: byte[]) : int[] option =
         try
             let r i = (int data.[i] <<< 8) ||| int data.[i+1]
             let r32 i = (int data.[i] <<< 24) ||| (int data.[i+1] <<< 16) ||| (int data.[i+2] <<< 8) ||| int data.[i+3]
@@ -2178,58 +2178,64 @@ module FontResolve =
             if cmapOff = 0 then None
             else
                 let numSub = r (cmapOff + 2)
-                let map = Array.create 256 0
-                let mutable found = false
+                let mutable selected = 0
+                let mutable priority = -1
+                let mutable windowsSymbol = false
                 for i in 0..numSub-1 do
-                    if not found then
-                        let sOff = cmapOff + 4 + i * 8
-                        let subtableOff = cmapOff + r32 (sOff + 4)
-                        let fmt = r subtableOff
-                        if fmt = 6 then
-                            let firstCode = r (subtableOff + 6)
-                            let entryCount = r (subtableOff + 8)
-                            for j in 0..entryCount-1 do
-                                let code = firstCode + j
-                                if code < 256 then
-                                    map.[code] <- r (subtableOff + 10 + j * 2)
-                            found <- true
-                        elif fmt = 4 then
-                            let segCount = r (subtableOff + 6) / 2
-                            let endCodeOff = subtableOff + 14
-                            let startCodeOff = endCodeOff + segCount * 2 + 2
-                            let idDeltaOff = startCodeOff + segCount * 2
-                            let idRangeOff = idDeltaOff + segCount * 2
-                            for j in 0..segCount-1 do
-                                let startCode = r (startCodeOff + j * 2)
-                                let endCode = r (endCodeOff + j * 2)
-                                let delta = int16 (r (idDeltaOff + j * 2))
-                                let rangeOff = r (idRangeOff + j * 2)
-                                if startCode < 256 && endCode < 65535 then
-                                    for code in startCode..min endCode 255 do
-                                        let gid =
-                                            if rangeOff = 0 then (code + int delta) &&& 0xFFFF
-                                            else
-                                                let idx = idRangeOff + j * 2 + rangeOff + (code - startCode) * 2
-                                                if idx + 1 < data.Length then
-                                                    let g = r idx
-                                                    if g = 0 then 0 else (g + int delta) &&& 0xFFFF
-                                                else 0
-                                        map.[code] <- gid
-                            found <- true
-                // Symbolic subset TrueType fonts commonly carry only a Macintosh
-                // format-0 cmap: its 256 entries map PDF character bytes directly
-                // to glyph IDs. Prefer format 4/6 above when both are present.
-                if not found then
-                    for i in 0..numSub-1 do
-                        if not found then
-                            let sOff = cmapOff + 4 + i * 8
-                            let subtableOff = cmapOff + r32 (sOff + 4)
-                            if r subtableOff = 0 && r (subtableOff + 2) >= 262
-                               && subtableOff + 262 <= data.Length then
-                                for code in 0..255 do
-                                    map.[code] <- int data.[subtableOff + 6 + code]
-                                found <- true
-                if found then Some map else None
+                    let entry = cmapOff + 4 + i * 8
+                    let sub = cmapOff + r32 (entry + 4)
+                    let format = r sub
+                    if format = 4 || format = 6 || (format = 0 && r (sub + 2) >= 262 && sub + 262 <= data.Length) then
+                        let platform, encoding = r entry, r (entry + 2)
+                        let symbol = symbolic && platform = 3 && encoding = 0
+                        let rank =
+                            (if symbol then 4 elif symbolic && platform = 1 && encoding = 0 then 2 else 0)
+                            + (if format = 0 then 0 else 1)
+                        if rank > priority then
+                            selected <- sub
+                            priority <- rank
+                            windowsSymbol <- symbol
+                if priority < 0 then None
+                else
+                    // ISO 32000-1 §9.6.6.4: a Windows Symbol (3,0) subtable
+                    // addresses a PDF byte in a single 00xx/F0xx/F1xx/F2xx page.
+                    // Do not fold Unicode cmap entries into unrelated byte codes.
+                    let codeBase first =
+                        let page = first &&& 0xff00
+                        if windowsSymbol && page >= 0xf000 && page <= 0xf200 then page else 0
+                    let map = Array.zeroCreate 256
+                    match r selected with
+                    | 0 ->
+                        for code in 0..255 do map.[code] <- int data.[selected + 6 + code]
+                    | 6 ->
+                        let first = r (selected + 6)
+                        let count = r (selected + 8)
+                        let low = first - codeBase first
+                        for j in 0 .. min (count - 1) (255 - low) do
+                            map.[low + j] <- r (selected + 10 + j * 2)
+                    | _ -> // format 4
+                        let segments = r (selected + 6) / 2
+                        let ends = selected + 14
+                        let starts = ends + segments * 2 + 2
+                        let deltas = starts + segments * 2
+                        let ranges = deltas + segments * 2
+                        let baseCode = codeBase (r starts)
+                        for j in 0..segments-1 do
+                            let first = r (starts + j * 2)
+                            let last = min (r (ends + j * 2)) (baseCode + 255)
+                            let delta = int (int16 (r (deltas + j * 2)))
+                            let range = r (ranges + j * 2)
+                            for code in max first baseCode .. last do
+                                let gid =
+                                    if range = 0 then (code + delta) &&& 0xffff
+                                    else
+                                        let idx = ranges + j * 2 + range + (code - first) * 2
+                                        if idx + 1 >= data.Length then 0
+                                        else
+                                            let g = r idx
+                                            if g = 0 then 0 else (g + delta) &&& 0xffff
+                                map.[code - baseCode] <- gid
+                    Some map
         with _ -> None
 
     let private buildNameBasedByteMap (encoding: string) (encodingDiffs: Map<int, string>) (nameToGlyph: Collections.Generic.Dictionary<string, int>) : int[] =
@@ -2481,7 +2487,11 @@ module FontResolve =
                                             Type1FontData (data, length1, length2, glyphWidths, ascender, descender), Some byteMap
                                         with _ -> NoFontData, None
                                     else
-                                        let gm = parseFontCmap data
+                                        let symbolic =
+                                            match Pdf.dictGet doc "Flags" fdObj |> Option.map (Pdf.deref doc) with
+                                            | Some (PdfInt flags) -> flags &&& 4L <> 0L
+                                            | _ -> false
+                                        let gm = parseFontCmap symbolic data
                                         TrueTypeFontData data, gm
                                 else NoFontData, None
                             with _ -> NoFontData, None

@@ -416,6 +416,37 @@ let freeTextEncodingRegression () =
     check "FreeText paints the Type3 CharProc selected by indirect Differences"
         (pixels.[30*80+24] = Pixel.pack 0uy 0uy 255uy 255uy && pixels.[30*80+35] = 0xffffffffu)
 
+// Self-contained three-glyph TrueType font: .notdef is empty, glyphs 1 and 2
+// are rectangles in the left and right halves of the em. The (3,0) cmap maps
+// F041/F042 to 1/2; its MacRoman and Windows Unicode cmaps map A/B to 2/1.
+let symbolicCmapFixture () =
+    use stream = Reflection.Assembly.GetExecutingAssembly().GetManifestResourceStream("symbol-rectangles.base64")
+    use reader = new IO.StreamReader(stream)
+    let data = text (Convert.FromBase64String(reader.ReadToEnd()))
+    let content = "BT /Sym 20 Tf 10 40 Td (AB) Tj ET BT /Latin 20 Tf 10 10 Td (AB) Tj ET"
+    let font encoding descriptor =
+        $"<</Type /Font /Subtype /TrueType /BaseFont /SymbolFixture /FirstChar 65 /LastChar 66 /Widths [1000 1000] /FontDescriptor {descriptor} 0 R {encoding}>>"
+    let descriptor flags =
+        $"<</Type /FontDescriptor /FontName /SymbolFixture /Flags {flags} /FontBBox [100 200 900 800] /Ascent 800 /Descent -200 /CapHeight 800 /ItalicAngle 0 /StemV 80 /FontFile2 9 0 R>>"
+    build normal
+        [ 1, "<</Type /Catalog /Pages 2 0 R>>"
+          2, "<</Type /Pages /Kids [3 0 R] /Count 1>>"
+          3, "<</Type /Page /Parent 2 0 R /MediaBox [0 0 60 70] /Resources <</Font <</Sym 5 0 R /Latin 6 0 R>>>> /Contents 4 0 R>>"
+          4, $"<</Length {content.Length}>>\nstream\n{content}\nendstream"
+          5, font "" 7
+          6, font "/Encoding /WinAnsiEncoding" 8
+          7, descriptor "10 0 R"
+          8, descriptor "32"
+          9, $"<</Length {data.Length} /Length1 {data.Length}>>\nstream\n{data}\nendstream"
+          10, "4" ] 1
+
+let symbolicCmapRegression () =
+    let doc = Pdf.openData (symbolicCmapFixture ())
+    let pixels = renderPage (RenderOptions.native ()) doc 1 1.0 |> Option.get |> rasterize
+    let row y = [for x in [15; 25; 35; 45] -> pixels.[y * 60 + x] = 0xff000000u]
+    check "Windows Symbol byte codes select left/right glyphs" (row 20 = [true; false; false; true])
+    check "nonsymbolic WinAnsi A/B still select Unicode right/left glyphs" (row 50 = [false; true; true; false])
+
 [<EntryPoint>]
 let main _ =
     test "FreeText appearance with indirect font encoding differences" freeTextEncodingRegression
@@ -496,6 +527,8 @@ let main _ =
                            [5,font.Replace(" /ToUnicode 6 0 R", "")] "BT /F1 20 Tf 10 50 Td (AB) Tj ET" 1.0 |> rasterize
         check "ToUnicode codespace cannot change simple-font painted glyphs"
             (rasterize (commands, width, height, chars) = expected))
+
+    test "symbolic and Unicode TrueType encodings select distinct visible glyphs" symbolicCmapRegression
 
     test "symbolic TrueType format-0 cmap maps PDF bytes to glyphs" (fun () ->
         let data = Array.zeroCreate<byte> 302

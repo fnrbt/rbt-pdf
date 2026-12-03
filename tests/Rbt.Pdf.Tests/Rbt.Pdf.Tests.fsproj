@@ -8,6 +8,7 @@
     <Compile Include="JpxRegression.fs" />
     <Compile Include="Program.fs" />
     <EmbeddedResource Include="jpx-tiled.base64" LogicalName="jpx-tiled.base64" />
+    <EmbeddedResource Include="symbol-rectangles.base64" LogicalName="symbol-rectangles.base64" />
     <EmbeddedResource Include="jpx-tiled-mct.base64" LogicalName="jpx-tiled-mct.base64" />
     <EmbeddedResource Include="vertical-cid.pdf" LogicalName="vertical-cid.pdf" />
     <EmbeddedResource Include="vertical-cid-default.pdf" LogicalName="vertical-cid-default.pdf" />
