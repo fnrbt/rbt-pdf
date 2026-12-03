@@ -40,6 +40,20 @@ let private toInt32 (value: float) =
         let modulo = ((truncated % 4294967296.0) + 4294967296.0) % 4294967296.0
         if modulo >= 2147483648.0 then int (modulo - 4294967296.0) else int modulo
 
+// Fable's shared array indexer sees many unrelated array kinds while parsing a PDF.
+// Keep these hot accesses specific to Float32Array. A bad index still goes through
+// the standard checked indexer. Native F# already emits typed array accesses.
+#if FABLE_COMPILER
+let private get (a: float32[]) i =
+    if uint i < uint a.Length then (a :> Collections.Generic.IList<float32>)[i] else a[i]
+let private put (a: float32[]) i value =
+    if uint i < uint a.Length then (a :> Collections.Generic.IList<float32>)[i] <- value
+    else a[i] <- value
+#else
+let inline private get (a: float32[]) i = a[i]
+let inline private put (a: float32[]) i value = a[i] <- value
+#endif
+
 let private extend (buffer: float32[]) offset size =
     // Section F.3.7: symmetric extension, with the source's maximum padding of four.
     let mutable i1 = offset - 1
@@ -47,27 +61,29 @@ let private extend (buffer: float32[]) offset size =
     let mutable i2 = offset + size - 2
     let mutable j2 = offset + size
     for _ = 0 to 2 do
-        buffer[i1] <- buffer[j1]
+        put buffer i1 (get buffer j1)
         i1 <- i1 - 1
         j1 <- j1 + 1
-        buffer[j2] <- buffer[i2]
+        put buffer j2 (get buffer i2)
         j2 <- j2 + 1
         i2 <- i2 - 1
-    buffer[i1] <- buffer[j1]
-    buffer[j2] <- buffer[i2]
+    put buffer i1 (get buffer j1)
+    put buffer j2 (get buffer i2)
 
 let private filter reversible (x: float32[]) offset length =
+    let inline read i = float (get x i)
+    let inline write i v = put x i (float32 v)
     let len = length >>> 1
     if reversible then
         let mutable j = offset
         for _ = 0 to len do
-            let adjustment = (toInt32 (float x[j - 1] + float x[j + 1] + 2.0)) >>> 2
-            x[j] <- float32 (float x[j] - float adjustment)
+            let adjustment = (toInt32 (read (j - 1) + read (j + 1) + 2.0)) >>> 2
+            write j (read j - float adjustment)
             j <- j + 2
         j <- offset + 1
         for _ = 0 to len - 1 do
-            let adjustment = (toInt32 (float x[j - 1] + float x[j + 1])) >>> 1
-            x[j] <- float32 (float x[j] + float adjustment)
+            let adjustment = (toInt32 (read (j - 1) + read (j + 1))) >>> 1
+            write j (read j + float adjustment)
             j <- j + 2
     else
         let alpha = -1.586134342059924
@@ -79,85 +95,51 @@ let private filter reversible (x: float32[]) offset length =
         // As in pdf.js, Float32Array assignment rounds after each update.
         let scaleEven = offset - 3
         for n = 0 to len + 3 do
-            x[scaleEven + n * 2] <- float32 (float x[scaleEven + n * 2] * ki)
+            write (scaleEven + n * 2) (read (scaleEven + n * 2) * ki)
 
-        let mutable j = offset - 2
-        let mutable current = delta * float x[j - 1]
-        let mutable n = len + 3
-        while n > 0 do
-            let next = delta * float x[j + 1]
-            x[j] <- float32 (k * float x[j] - current - next)
-            n <- n - 1
-            if n > 0 then
-                j <- j + 2
-                current <- delta * float x[j + 1]
-                x[j] <- float32 (k * float x[j] - current - next)
-                n <- n - 1
-            j <- j + 2
-
-        j <- offset - 1
-        current <- gamma * float x[j - 1]
-        n <- len + 2
-        while n > 0 do
-            let next = gamma * float x[j + 1]
-            x[j] <- float32 (float x[j] - current - next)
-            n <- n - 1
-            if n > 0 then
-                j <- j + 2
-                current <- gamma * float x[j + 1]
-                x[j] <- float32 (float x[j] - current - next)
-                n <- n - 1
-            j <- j + 2
-
-        j <- offset
-        current <- beta * float x[j - 1]
-        n <- len + 1
-        while n > 0 do
-            let next = beta * float x[j + 1]
-            x[j] <- float32 (float x[j] - current - next)
-            n <- n - 1
-            if n > 0 then
-                j <- j + 2
-                current <- beta * float x[j + 1]
-                x[j] <- float32 (float x[j] - current - next)
-                n <- n - 1
-            j <- j + 2
-
-        if len <> 0 then
-            j <- offset + 1
-            current <- alpha * float x[j - 1]
-            n <- len
-            while n > 0 do
-                let next = alpha * float x[j + 1]
-                x[j] <- float32 (float x[j] - current - next)
-                n <- n - 1
-                if n > 0 then
-                    j <- j + 2
-                    current <- alpha * float x[j + 1]
-                    x[j] <- float32 (float x[j] - current - next)
-                    n <- n - 1
-                j <- j + 2
+        // Keep the original subtraction order: the second update in each
+        // pair subtracts its right neighbour before its left neighbour.
+        let inline lift coefficient normalize start count =
+            let inline scaled i = if normalize then k * read i else read i
+            let mutable j = start
+            let stop = start + 2 * count
+            let mutable left = coefficient * read (j - 1)
+            while j + 2 < stop do
+                let middle = coefficient * read (j + 1)
+                let right = coefficient * read (j + 3)
+                write j (scaled j - left - middle)
+                write (j + 2) (scaled (j + 2) - right - middle)
+                left <- right
+                j <- j + 4
+            if j < stop then
+                write j (scaled j - left - coefficient * read (j + 1))
+        lift delta true (offset - 2) (len + 3)
+        lift gamma false (offset - 1) (len + 2)
+        lift beta false offset (len + 1)
+        lift alpha false (offset + 1) len
 
 let private oddPhaseFilter reversible (x: float32[]) offset length =
+    let inline read i = float (get x i)
+    let inline write i v = put x i (float32 v)
     let last = offset + length
     let refresh () = extend x offset length
     let lift coefficient start =
         let mutable j = offset + start
         while j < last do
-            x[j] <- float32 (float x[j] - coefficient * (float x[j - 1] + float x[j + 1]))
+            write j (read j - coefficient * (read (j - 1) + read (j + 1)))
             j <- j + 2
         refresh ()
     if reversible then
         let mutable j = offset + 1
         while j < last do
-            let adjustment = (toInt32 (float x[j - 1] + float x[j + 1] + 2.0)) >>> 2
-            x[j] <- float32 (float x[j] - float adjustment)
+            let adjustment = (toInt32 (read (j - 1) + read (j + 1) + 2.0)) >>> 2
+            write j (read j - float adjustment)
             j <- j + 2
         refresh ()
         j <- offset
         while j < last do
-            let adjustment = (toInt32 (float x[j - 1] + float x[j + 1])) >>> 1
-            x[j] <- float32 (float x[j] + float adjustment)
+            let adjustment = (toInt32 (read (j - 1) + read (j + 1))) >>> 1
+            write j (read j + float adjustment)
             j <- j + 2
         refresh ()
     else
@@ -168,12 +150,12 @@ let private oddPhaseFilter reversible (x: float32[]) offset length =
         let k = 1.230174104914001
         let mutable j = offset
         while j < last do
-            x[j] <- float32 (float x[j] / k)
+            write j (read j / k)
             j <- j + 2
         refresh ()
         j <- offset + 1
         while j < last do
-            x[j] <- float32 (k * float x[j] - delta * float x[j - 1] - delta * float x[j + 1])
+            write j (k * read j - delta * read (j - 1) - delta * read (j + 1))
             j <- j + 2
         refresh ()
         lift gamma 0
@@ -196,33 +178,43 @@ let private iterate reversible (ll: Level) (high: Level) =
             let targetRow = (y * 2 + yParity) * width
             let sourceRow = y * ll.width
             for x = 0 to ll.width - 1 do
-                items[targetRow + x * 2 + xParity] <- ll.items[sourceRow + x]
+                put items (targetRow + x * 2 + xParity) (get ll.items (sourceRow + x))
 
         let padding = 4
         if width = 1 then
             if xParity <> 0 then
                 for y = 0 to height - 1 do
-                    items[y] <- items[y] * 0.5f
+                    put items y (get items y * 0.5f)
         else
             let row = Array.zeroCreate<float32> (width + padding * 2 + xParity)
             for y = 0 to height - 1 do
-                Array.Copy(items, y * width, row, padding, width)
-                extend row padding width
-                if xParity = 0 then filter reversible row padding width
-                else oddPhaseFilter reversible row padding width
-                Array.Copy(row, padding, items, y * width, width)
+                let start = y * width
+                let stop = start + width
+                let mutable i = start
+                // A row of positive zeros is unchanged by every lift. The
+                // double reciprocal distinguishes +0 from -0 and subnormals.
+                // Very short rows still use the normal padded boundary path.
+                if width > padding then
+                    while i < stop && Double.IsPositiveInfinity(1.0 / float (get items i)) do
+                        i <- i + 1
+                if i < stop then
+                    Array.Copy(items, start, row, padding, width)
+                    extend row padding width
+                    if xParity = 0 then filter reversible row padding width
+                    else oddPhaseFilter reversible row padding width
+                    Array.Copy(row, padding, items, start, width)
 
         if height = 1 then
             if yParity <> 0 then
-                for x = 0 to width - 1 do items[x] <- items[x] * 0.5f
+                for x = 0 to width - 1 do put items x (get items x * 0.5f)
         else
             let column = Array.zeroCreate<float32> (height + padding * 2 + yParity)
             for x = 0 to width - 1 do
-                for y = 0 to height - 1 do column[padding + y] <- items[y * width + x]
+                for y = 0 to height - 1 do put column (padding + y) (get items (y * width + x))
                 extend column padding height
                 if yParity = 0 then filter reversible column padding height
                 else oddPhaseFilter reversible column padding height
-                for y = 0 to height - 1 do items[y * width + x] <- column[padding + y]
+                for y = 0 to height - 1 do put items (y * width + x) (get column (padding + y))
         { width = width; height = height; items = items; x0 = high.x0; y0 = high.y0 }
 
 /// Reconstruct all decomposition levels using each level's own origin.

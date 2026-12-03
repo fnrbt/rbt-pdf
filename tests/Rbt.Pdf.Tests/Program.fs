@@ -544,6 +544,32 @@ let symbolicCmapRegression () =
     check "Windows Symbol byte codes select left/right glyphs" (row 20 = [true; false; false; true])
     check "nonsymbolic WinAnsi A/B still select Unicode right/left glyphs" (row 50 = [false; true; true; false])
 
+let readOnlyFontRegression () =
+    let session width1 width2 =
+        let page font = $"<</Type /Page /Parent 2 0 R /MediaBox [0 0 60 60] /Resources <</Font <</F {font} 0 R>>>> /Contents 5 0 R>>"
+        let font width = $"<</Type /Font /Subtype /Type1 /BaseFont /Helvetica /FirstChar 65 /LastChar 65 /Widths [{width}] /ToUnicode 8 0 R>>"
+        let stream (body: string) = $"<</Length {body.Length}>>\nstream\n{body}\nendstream"
+        let bytes = build normal
+                        [ 1, "<</Type /Catalog /Pages 2 0 R>>"
+                          2, "<</Type /Pages /Kids [3 0 R 4 0 R] /Count 2>>"
+                          3, page 6; 4, page 7; 5, stream "BT /F 20 Tf 10 30 Td (A) Tj ET"
+                          6, font width1; 7, font width2; 8, stream "/Labels usecmap" ] 1
+        ReadOnlyPageRenderer(Pdf.openData bytes)
+    let options label =
+        let cmap = latin1 $"1 beginbfchar\n<41> <{label}>\nendbfchar"
+        { RenderOptions.native () with CMaps = Map.ofList ["Labels", cmap] }
+    let selected (renderer: ReadOnlyPageRenderer) opts page scale =
+        let _, _, _, boxes = renderer.RenderPage opts page scale |> Option.get
+        boxes |> Array.map (fun b -> b.Char, b.W)
+    let first, other = session 300 900, session 500 700
+    let alpha, beta = options "03B1", options "03B2"
+    check "session fonts distinguish dictionaries, documents, zoom and CMaps"
+        (selected first alpha 1 1.0 = [|"α", 6.0|] &&
+         selected first alpha 2 1.0 = [|"α", 18.0|] &&
+         selected other alpha 1 1.0 = [|"α", 10.0|] &&
+         selected first alpha 1 2.0 = [|"α", 12.0|] &&
+         selected first beta 1 1.0 = [|"β", 6.0|])
+
 let private runTests () =
     test "FreeText appearance with indirect font encoding differences" freeTextEncodingRegression
     test "baseline" (fun () -> assertHello "baseline" (build normal onePage 1))
@@ -625,6 +651,7 @@ let private runTests () =
             (rasterize (commands, width, height, chars) = expected))
 
     test "symbolic and Unicode TrueType encodings select distinct visible glyphs" symbolicCmapRegression
+    test "read-only viewer font identity" readOnlyFontRegression
 
     test "symbolic TrueType format-0 cmap maps PDF bytes to glyphs" (fun () ->
         let data = Array.zeroCreate<byte> 302

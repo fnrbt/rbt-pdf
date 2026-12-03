@@ -467,3 +467,26 @@ Profiles point to different next steps for different documents:
 - **Fonts:** a text/vector page spent about 62 ms in the worker font path,
   including Type 1 parsing/decryption. Measure document-scoped reuse across
   pages; bound retained data and verify both outlines and selectable text.
+
+## JPX wavelets and read-only font reuse (0.1.28)
+
+Against 0.1.27, the warm Chromium worker render of *The Jungle* p1 dropped
+from 3,677 to 1,497 ms; native commands plus raster fell from 209 to 180 ms.
+Fable's generic array accessors were expensive in the inner reconstruction
+loops. Localized checked accesses and skipping unchanged zero rows reduced
+sampled wavelet time from 2,437 to 176 ms. The lifting math is shared F#.
+Dense RGB noise improved from 942 to 790 ms in Chromium; one small native
+odd-origin case rose from 5.17 to 5.41 ms. Six page fixtures retained their
+pixel/text hashes and 104 boundary configurations retained exact float32
+results. Next candidates in the scan profile: `JpxDecode.writeTile` and
+coefficient copying/bitplane decoding.
+
+TraceMonkey p1 uses 12 embedded Type1 fonts. Previously both mapping and
+outline preparation parsed each font on every render. The worker now retains
+up to 32 resolved fonts between pages of one read-only document. Warm request
+to bitmap fell from 104 to 41 ms; native warm command generation fell from
+7.99 to 3.26 ms. This does not remove either cold parse (first worker render:
+162 vs 168 ms). Cross-document identity, eviction, distinct encodings over
+shared font bytes, and zoom/transform pixel and text parity were checked.
+The mutable authoring API remains stateless. To improve first render, expose
+a parsed Type1 program to the outline loader rather than growing the cache.

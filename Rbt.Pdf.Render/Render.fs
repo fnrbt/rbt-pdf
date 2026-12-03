@@ -282,11 +282,14 @@ let private managedGroup (parent: PdfColor.WorkingSpace) (child: PdfColor.Workin
         else ColorManagedGroup(groupConversion parent target, isolated, knockout, opacity, mode, mask, children)
     | _ -> TransparencyGroup(isolated, knockout, opacity, mode, mask, children)
 
-let rec private renderContent opts doc resolveColor resources data initialState initialWorking viewport scale depth =
-    if depth > 32 then invalidOp "PDF content recursion limit exceeded"
-    renderTokens opts doc resolveColor resources (tokenize data) initialState initialWorking viewport scale depth
+// Include the resource name: when /BaseFont is missing it selects Standard 14 widths.
+type private FontCache = Collections.Generic.Dictionary<struct (PdfObj * string), FontInfo>
 
-and private renderTokens (opts: RenderOptions) (doc: PdfDocument) (resolveColor: PdfObj -> PdfObj -> PdfColor.Space option) (resources: PdfObj) (tokens: Token list) (initialState: GraphicsState) (initialWorking: PdfColor.WorkingSpace option) (viewport: PageGeometry.Viewport) (scale: float) (depth: int) : Cmd list * CharBox[] =
+let rec private renderContent opts doc fonts resolveColor resources data initialState initialWorking viewport scale depth =
+    if depth > 32 then invalidOp "PDF content recursion limit exceeded"
+    renderTokens opts doc fonts resolveColor resources (tokenize data) initialState initialWorking viewport scale depth
+
+and private renderTokens (opts: RenderOptions) (doc: PdfDocument) (fonts: FontCache) (resolveColor: PdfObj -> PdfObj -> PdfColor.Space option) (resources: PdfObj) (tokens: Token list) (initialState: GraphicsState) (initialWorking: PdfColor.WorkingSpace option) (viewport: PageGeometry.Viewport) (scale: float) (depth: int) : Cmd list * CharBox[] =
             let mutable currentResources = resources
             let mutable defaultCTM = initialState.CTM
             let mutable defaultAlphaIsShape = initialState.AlphaIsShape
@@ -357,7 +360,6 @@ and private renderTokens (opts: RenderOptions) (doc: PdfDocument) (resolveColor:
             let mutable inText = false
             let textClip = ResizeArray<PathSeg list>()
             let mutable hasTextClip = false
-            let fontCache = Collections.Generic.Dictionary<PdfObj, FontInfo>()
             // A resource name is scoped to its resource dictionary. Reusing a
             // parsed space avoids decoding the same ICC stream for every sc/SC.
             // Reference identity avoids hashing resource trees and stream bytes.
@@ -468,7 +470,7 @@ and private renderTokens (opts: RenderOptions) (doc: PdfDocument) (resolveColor:
                                 let tileViewport =
                                     { viewport with Bounds = (x0, y0, x1, y1); Width = x1 - x0; Height = y1 - y0; Transform = Matrix3x2.identity }
                                 let tileScale = scale * max (sqrt (patternToPage.M11 ** 2.0 + patternToPage.M12 ** 2.0)) (sqrt (patternToPage.M21 ** 2.0 + patternToPage.M22 ** 2.0))
-                                let tileCommands, _ = renderContent opts doc resolveColor tileResources (Pdf.getStreamData doc pattern) tileState working tileViewport tileScale (depth + 1)
+                                let tileCommands, _ = renderContent opts doc fonts resolveColor tileResources (Pdf.getStreamData doc pattern) tileState working tileViewport tileScale (depth + 1)
                                 let tileBounds = [MoveTo(vec2 x0 y0); LineTo(vec2 x1 y0); LineTo(vec2 x1 y1); LineTo(vec2 x0 y1); Close]
                                 let cell = [Clip(tileBounds, NonZero, tileCommands)]
                                 // Render a single period, including cells that overlap it.
@@ -581,11 +583,12 @@ and private renderTokens (opts: RenderOptions) (doc: PdfDocument) (resolveColor:
                 let key = Pdf.dictGet doc "Font" currentResources |> Option.bind (Pdf.dictGet doc gs.FontName)
                 match key with
                 | Some obj ->
-                    match fontCache.TryGetValue obj with
+                    let fontKey = struct (obj, gs.FontName)
+                    match fonts.TryGetValue fontKey with
                     | true, info -> info
                     | _ ->
                         let info = Fonts.resolve opts.CMaps doc currentResources gs.FontName
-                        fontCache.[obj] <- info
+                        fonts.Add(fontKey, info)
                         info
                 | None -> Fonts.resolve opts.CMaps doc currentResources gs.FontName
 
@@ -649,7 +652,7 @@ and private renderTokens (opts: RenderOptions) (doc: PdfDocument) (resolveColor:
                             let glyphText = { M11 = gs.FontSize * horizontal; M12 = 0.0; M21 = 0.0; M22 = gs.FontSize; DX = advance * horizontal; DY = gs.TextRise + advanceY }
                             let glyphCTM = Matrix3x2.multiply (Matrix3x2.multiply (Matrix3x2.multiply fi.Type3Matrix glyphText) textMatrix) gs.CTM
                             let glyphResources = fi.Type3Resources |> Option.defaultValue currentResources
-                            let glyphCmds, _ = renderContent opts doc resolveColor glyphResources data { gs with CTM = glyphCTM } working viewport scale (depth + 1)
+                            let glyphCmds, _ = renderContent opts doc fonts resolveColor glyphResources data { gs with CTM = glyphCTM } working viewport scale (depth + 1)
                             cmds.AddRange glyphCmds
                         | _ -> ()
                         match fi.Type3Font, fi.EmbeddedFont, fi.ByteToGlyph, fi.IsComposite with
@@ -987,7 +990,7 @@ and private renderTokens (opts: RenderOptions) (doc: PdfDocument) (resolveColor:
                                             |> Option.exists PdfColor.isDeviceGray
                                         if declaredGray then Some PdfColor.deviceGraySpace
                                         else groupDict |> Option.bind (groupWorkingSpace doc resolveColor maskResources) |> Option.orElse working
-                                    let children, _ = renderContent opts doc resolveColor maskResources (Pdf.getStreamData doc group) maskState maskWorking viewport scale (depth + 1)
+                                    let children, _ = renderContent opts doc fonts resolveColor maskResources (Pdf.getStreamData doc group) maskState maskWorking viewport scale (depth + 1)
                                     let knockout = groupDict |> Option.bind (Pdf.dictGet doc "K") |> Option.map (Pdf.deref doc) = Some (PdfBool true)
                                     let isolated = groupDict |> Option.bind (Pdf.dictGet doc "I") |> Option.map (Pdf.deref doc) = Some (PdfBool true)
                                     // The mask surface holds group-space pixels, not parent-space pixels.
@@ -1760,7 +1763,7 @@ let private widgetAppearance (opts: RenderOptions) (doc: PdfDocument) acro annot
 
 let private appearanceInvocation = "/Appearance Do"B
 
-let private renderAnnotations opts doc resolveColor page resources working viewport scale =
+let private renderAnnotations opts doc fonts resolveColor page resources working viewport scale =
     let commands = ResizeArray<Cmd>()
     let boxes = ResizeArray<CharBox>()
     match Pdf.dictGet doc "Annots" page |> Option.map (Pdf.deref doc) with
@@ -1821,7 +1824,7 @@ let private renderAnnotations opts doc resolveColor page resources working viewp
                             let invocationResources =
                                 PdfDict (Map.ofList ["XObject", PdfDict (Map.ofList ["Appearance", form])])
                             let painted, chars =
-                                renderContent opts doc resolveColor invocationResources appearanceInvocation
+                                renderContent opts doc fonts resolveColor invocationResources appearanceInvocation
                                     { defaultState with CTM = placement } working viewport scale 0
                             let rect =
                                 [ MoveTo(vec2 x0 y0); LineTo(vec2 x1 y0)
@@ -1833,7 +1836,7 @@ let private renderAnnotations opts doc resolveColor page resources working viewp
     | _ -> ()
     commands |> Seq.toList, boxes.ToArray()
 
-let renderPage (opts: RenderOptions) (doc: PdfDocument) (pageNum: int) (scale: float) : (Cmd list * float * float * CharBox[]) option =
+let private renderPageWithFonts fonts (opts: RenderOptions) (doc: PdfDocument) (pageNum: int) (scale: float) : (Cmd list * float * float * CharBox[]) option =
     match Pdf.getPage doc pageNum with
     | None -> None
     | Some pageRef ->
@@ -1853,9 +1856,9 @@ let renderPage (opts: RenderOptions) (doc: PdfDocument) (pageNum: int) (scale: f
             let pageWorking = pageGroupDict |> Option.bind (groupWorkingSpace doc resolveColor resources)
             let pageCommands, pageChars =
                 if pageTokens.IsEmpty then [], [||]
-                else renderTokens opts doc resolveColor resources pageTokens defaultState pageWorking viewport scale 0
+                else renderTokens opts doc fonts resolveColor resources pageTokens defaultState pageWorking viewport scale 0
             let annotationCommands, annotationChars =
-                renderAnnotations opts doc resolveColor pageObj resources pageWorking viewport scale
+                renderAnnotations opts doc fonts resolveColor pageObj resources pageWorking viewport scale
             let x0, y0, x1, y1 = viewport.Bounds
             let pageClip =
                 [ MoveTo(vec2 x0 y0); LineTo(vec2 x1 y0)
@@ -1874,3 +1877,26 @@ let renderPage (opts: RenderOptions) (doc: PdfDocument) (pageNum: int) (scale: f
                     { cb with X = float (min p0.X p1.X); Y = float (min p0.Y p1.Y)
                               W = float (abs (p1.X - p0.X)); H = float (abs (p1.Y - p0.Y)) })
             Some (scaledCmds, pageW, pageH, scaledCharBoxes)
+
+/// Render one page, resolving resources afresh so callers may edit the PDF between renders.
+let renderPage opts doc pageNum scale =
+    renderPageWithFonts (FontCache()) opts doc pageNum scale
+
+/// Serial rendering of one read-only PDF. Do not edit the document or its CMap
+/// bytes while using this renderer; renderPage is the stateless authoring API.
+type ReadOnlyPageRenderer(doc: PdfDocument) =
+    let mutable cached : (Map<string, byte[]> * FontCache) option = None
+
+    member _.RenderPage opts pageNum scale =
+        let fonts =
+            match cached with
+            | Some (maps, fonts) when obj.ReferenceEquals(maps, opts.CMaps) -> fonts
+            | _ ->
+                let fonts = FontCache()
+                cached <- Some (opts.CMaps, fonts)
+                fonts
+        try renderPageWithFonts fonts opts doc pageNum scale
+        finally
+            // Large pages can use all of their fonts during a render, but do
+            // not retain their entries or dictionary capacity between requests.
+            if fonts.Count > 32 then cached <- None

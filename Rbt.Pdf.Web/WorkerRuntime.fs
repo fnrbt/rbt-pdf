@@ -22,7 +22,7 @@ let private cmapNames =
        "KSC-EUC-H"; "KSC-EUC-V"; "KSCms-UHC-H"; "KSCms-UHC-V"; "UniKS-UCS2-H"; "UniKS-UCS2-V"
        "UniKS-UTF16-H"; "UniKS-UTF16-V"; "Adobe-Korea1-UCS2" |]
 
-let mutable private document : PdfDocument option = None
+let mutable private document : (PdfDocument * ReadOnlyPageRenderer) option = None
 let mutable private options : RenderOptions option = None
 let mutable private assetsBase = ""
 let mutable private cjkFont : Text.FontData option = None
@@ -84,7 +84,7 @@ let private pixelExtent (extent: float) =
 
 let private render (id: int) (pageNum: int) (scale: float) : JS.Promise<unit> =
     match document, options with
-    | Some doc, Some opts ->
+    | Some (doc, renderer), Some opts ->
         ImageSource.prepare doc pageNum
         |> promiseBind (fun () ->
             fallbackRequested <- false
@@ -93,14 +93,14 @@ let private render (id: int) (pageNum: int) (scale: float) : JS.Promise<unit> =
             let current =
                 if cjkFont.IsNone then { latest with CjkFont = lazy (fallbackRequested <- true; None) }
                 else latest
-            let first = renderPage current doc pageNum scale
+            let first = renderer.RenderPage current pageNum scale
             let finalResult =
                 if fallbackRequested then
                     match first with
                     | Some (_, _, _, boxes) when needsCjk boxes && cjkFont.IsNone ->
                         loadCjk () |> promiseMap (fun () ->
                             match options with
-                            | Some updated -> renderPage updated doc pageNum scale
+                            | Some updated -> renderer.RenderPage updated pageNum scale
                             | None -> None)
                     | _ -> promiseReturn first
                 else promiseReturn first
@@ -138,7 +138,7 @@ let private openDocument (id: int) (bytes: byte[]) (baseUrl: string) (skipSizes:
         else promiseReturn (opts, doc))
     |> promiseMap (fun (opts, doc) ->
         options <- Some opts
-        document <- Some doc
+        document <- Some (doc, ReadOnlyPageRenderer(doc))
         let response : obj =
             if skipSizes then emitJsExpr id "({kind:'opened', id:$0})"
             else emitJsExpr (id, pageSizes doc) "({kind:'opened', id:$0, sizes:$1})"
