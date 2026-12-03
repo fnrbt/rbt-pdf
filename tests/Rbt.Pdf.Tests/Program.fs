@@ -153,6 +153,28 @@ let predictedImageRegression () =
         check ("predicted RGB image: " + label)
             (pixels.[105] = Pixel.pack 0uy 0uy 255uy 255uy && pixels.[115] = Pixel.pack 0uy 255uy 0uy 255uy)
 
+let joinedContentFixture () =
+    let stream (s: string) = $"<</Length {s.Length}>>\nstream\n{s}\nendstream"
+    build normal
+        [ 1,"<</Type /Catalog /Pages 2 0 R>>"
+          2,"<</Type /Pages /Count 1 /Kids [3 0 R]>>"
+          3,"<</Type /Page /Parent 2 0 R /MediaBox [0 0 50 10] /Resources <<>> /Contents [4 0 R 5 0 R 6 0 R 7 0 R]>>"
+          // A missing separator after Q must not leak the preceding cm.
+          4,stream "q 1 0 0 1 40 0 cm 1 0 0 rg 0 0 10 10 re f Q"
+          // The next two junctions intentionally split a number and image samples.
+          5,stream "0.0 0 1 rg 0 0 10 10 re f 0 1 0 rg 10 0 1"
+          6,stream "0 10 re f q 10 0 0 10 20 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID Q"
+          7,stream "01 EI Q q 1 0 0 1 30 0 cm BX Q0 EX 0 0 0 rg 0 0 10 10 re f Q" ] 1
+
+let joinedContentRegression () =
+    let pixels = joinedContentFixture () |> Pdf.openData |> fun doc ->
+        renderPage (RenderOptions.native ()) doc 1 1.0 |> Option.get |> rasterize
+    check "Q and the next stream's color operand preserve painting positions"
+        (pixels.[255] = Pixel.pack 255uy 0uy 0uy 255uy && pixels.[295] = Pixel.pack 0uy 0uy 255uy 255uy)
+    check "a split width and active fill color survive the stream junction" (pixels.[265] = Pixel.pack 0uy 255uy 0uy 255uy)
+    check "binary samples spanning streams remain byte-exact" (pixels.[275] = Pixel.pack 49uy 48uy 81uy 255uy)
+    check "an unknown compatibility operator does not pop the graphics state" (pixels.[285] = Pixel.pack 0uy 0uy 0uy 255uy)
+
 let deviceNShadingFixture () =
     let tint = "{ 0 }" // Map independent tints (u, v) to RGB (u, v, 0).
     let colors = "[/DeviceN [/Warm /Cool] /DeviceRGB 6 0 R << /Subtype /DeviceN >>]"
@@ -1424,6 +1446,8 @@ let main _ =
         let cyclic = Rbt.Pdf.Render.Fonts.resolve cmaps doc (resources "CycleA") "F1"
         check "cyclic usecmap retains reachable mappings"
             (cyclic.IsVertical && Rbt.Pdf.Render.Fonts.cid cyclic 0x41 1 = 9))
+
+    test "page content junctions preserve graphics state and binary data" joinedContentRegression
 
     test "DeviceN shading and path tint colors" deviceNShadingRegression
 

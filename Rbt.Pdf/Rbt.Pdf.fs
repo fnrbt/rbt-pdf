@@ -1575,10 +1575,40 @@ module ContentStream =
     let private isDelimiter b = b = 40uy || b = 41uy || b = 60uy || b = 62uy || b = 91uy || b = 93uy || b = 47uy || b = 37uy || b = 123uy || b = 125uy
     let private isDigit b = b >= 48uy && b <= 57uy
 
+    // Content arrays are byte-concatenated: even a string or a binary image
+    // can span streams. Recover an omitted separator in e.g. "Q0.25" here,
+    // not by inserting whitespace in potentially valid page data.
+    let private tryOperatorAndNumber (s: string) =
+        let known = function
+            | "q" | "Q" | "cm" | "w" | "J" | "j" | "M" | "d" | "ri" | "i" | "gs"
+            | "m" | "l" | "c" | "v" | "y" | "h" | "re" | "S" | "s" | "f" | "F" | "f*"
+            | "B" | "B*" | "b" | "b*" | "n" | "W" | "W*" | "BT" | "ET" | "Tc" | "Tw"
+            | "Tz" | "TL" | "Tf" | "Tr" | "Ts" | "Td" | "TD" | "Tm" | "T*" | "Tj" | "TJ"
+            | "'" | "\"" | "d0" | "d1" | "CS" | "cs" | "SC" | "SCN" | "sc" | "scn"
+            | "G" | "g" | "RG" | "rg" | "K" | "k" | "sh" | "Do" | "MP" | "DP"
+            | "BMC" | "BDC" | "EMC" -> true
+            | _ -> false
+        let digit c = c >= '0' && c <= '9'
+        let rec split i =
+            if i <= 0 then None
+            else
+                let c = s.[i]
+                if digit c || c = '+' || c = '-' || c = '.' then
+                    let op = s.Substring(0, i)
+                    if known op then
+                        match Double.TryParse(s.Substring(i), Globalization.NumberStyles.Float, Globalization.CultureInfo.InvariantCulture) with
+                        | true, n when Lexer.finite n -> Some (op, n)
+                        | _ -> None
+                    else split (i-1)
+                else split (i-1)
+        if s.Length < 2 || s = "d0" || s = "d1" || not (digit s.[s.Length-1] || s.[s.Length-1] = '.') then None
+        else split (min 3 (s.Length-1))
+
     let tokenize (data: byte[]) : Token list =
         let len = data.Length
         let mutable pos = 0
         let tokens = ResizeArray<Token>()
+        let mutable compatibilityDepth = 0
 
         let peek () = if pos < len then Some data.[pos] else None
         let advance () = pos <- pos + 1
@@ -1740,6 +1770,12 @@ module ContentStream =
             | "true" -> TBool true
             | "false" -> TBool false
             | "BI" -> readInlineImage (); TOperator "__BI_HANDLED__"
+            | "BX" -> compatibilityDepth <- compatibilityDepth + 1; TOperator s
+            | "EX" -> compatibilityDepth <- max 0 (compatibilityDepth - 1); TOperator s
+            | _ when compatibilityDepth = 0 ->
+                match tryOperatorAndNumber s with
+                | Some (op, n) -> tokens.Add(TOperator op); TNumber n
+                | None -> TOperator s
             | _ -> TOperator s
 
         while pos < len do
